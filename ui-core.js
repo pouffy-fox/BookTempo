@@ -9,9 +9,9 @@
     ENV, st: E.emptyState(), backend: null, dirty: new Map(), queue: Promise.resolve(),
     views: {}, actions: {}, changes: {}, inputs: {}, route: { name: 'accueil', arg: '' }, installPrompt: null,
     ui: {
-      lib: { q: '', status: 'all', sort: 'added', dir: 'desc', genre: '', series: '', author: '', open: false },
+      lib: { q: '', status: 'all', sort: 'added', dir: 'desc', format: '', genre: '', series: '', author: '', open: false },
       cal: { mode: 'month', month: null, day: null },
-      stats: { period: 'month', from: '', to: '', cmpUnit: 'month', cmpMetric: 'pages' },
+      stats: { format: 'all', period: 'month', from: '', to: '', cmpUnit: 'month', cmpMetric: 'pages' },
       bookTab: 'apercu', bookScope: '', readBook: '',
     },
   };
@@ -35,7 +35,7 @@
   const dateShort = (d) => dateObj(d).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
   const monthName = (d, opt = { month: 'long', year: 'numeric' }) => dateObj(d).toLocaleDateString('fr-FR', opt);
   const today = () => E.dateStr(Date.now());
-  const plural = (n, one, many) => `${nf(0).format(n)} ${n > 1 ? many || one + 's' : one}`;
+  const plural = (n, one, many) => `${nf(0).format(n)} ${Math.round(n) > 1 ? many || one + 's' : one}`;
 
   /* ---------- Enregistrement ---------- */
   const channel = 'BroadcastChannel' in root ? new BroadcastChannel('booktempo') : null;
@@ -89,7 +89,10 @@
     return job;
   };
   /* Après une écriture interrompue (base de l'Artifact), un chronomètre déjà enregistré est écarté. */
-  App.sanitize = (st) => {
+  App.sanitize = (loaded) => {
+    /* Données d'une version antérieure : complétées une fois, puis enregistrées. */
+    const { st, ops } = E.migrate(loaded);
+    if (ops.length) setTimeout(() => App.commit(ops, { render: false }));
     const a = st.meta.active;
     if (a && (st.sessions[a.id] || !st.books[a.bookId])) delete st.meta.active;
     return st;
@@ -136,6 +139,8 @@
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         if (busy || !opts.onSubmit) return;
+        /* Une saisie illisible ne doit pas passer pour un champ vide. */
+        if ([...form.querySelectorAll('input[type="number"]')].some((x) => x.validity.badInput && x.offsetParent)) return api.error(['Un nombre saisi est illisible. Les pages s’écrivent en nombres entiers.']);
         busy = true;
         try { await opts.onSubmit(Object.fromEntries(new FormData(form)), api, form); } finally { busy = false; }
       });
@@ -227,6 +232,47 @@
     const h = Number(m[1]), mi = Number(m[2] || 0);
     return h < 24 && mi < 60 ? `${E.pad(h)}:${E.pad(mi)}` : t;
   }
+  /* ---------- Pourcentages et positions (les arrondis ne servent qu'à l'affichage) ---------- */
+  const pctText = (v) => (v == null ? '—' : nf(2).format(v < 100 && v > 99.99 ? 99.99 : v) + ' %');
+  /* Valeur d'un champ : exacte si elle est courte, sinon (conversion) arrondie à 2 décimales */
+  function pctField(v) {
+    if (v === null || v === undefined || v === '') return '';
+    const exact = Math.round(v * 1e6) / 1e6;
+    return String(Math.abs(v - exact) < 1e-9 ? exact : Math.round(v * 100) / 100).replace('.', ',');
+  }
+  function percentEcho(value, ref) {
+    const p = E.parsePercent(value);
+    return Number.isNaN(p) ? 'Indiquez un nombre entre 0 et 100.' : p === null || !ref ? '' : `≈ page papier ${Math.round((ref * p) / 100)} sur ${ref}`;
+  }
+  function percentInput(name, value, opts = {}) {
+    const shown = opts.raw !== undefined ? opts.raw : pctField(value);
+    return `<input type="text" name="${name}" id="${esc(opts.id || 'f-' + name)}" value="${esc(shown)}" inputmode="decimal" autocomplete="off" placeholder="0 à 100" data-percent data-total="${opts.ref || ''}" ${opts.attrs || ''}><small class="echo">${percentEcho(shown, opts.ref)}</small>`;
+  }
+  /* Position affichée d'un livre, à partir de E.progressOf */
+  function positionText(p) {
+    if (p.unit === 'percent') return p.percent == null ? 'Position inconnue' : `${pctText(p.percent)}${p.total && p.page != null ? ` · ≈ page papier ${Math.round(p.page)} sur ${p.total}` : ''}`;
+    if (p.format === 'digital') {
+      const share = p.percent == null ? '' : pctText(p.percent);
+      const eq = p.eq && p.eq.page != null ? ` · ≈ page papier ${Math.round(p.eq.page)} sur ${p.eq.total}` : '';
+      if (p.page == null) return (share || 'Position inconnue') + eq;
+      return p.total ? `Page numérique ${p.page} sur ${p.total} · ${share}${eq}` : `Page numérique ${p.page}${share ? ' · ' + share : ' · total numérique inconnu'}${eq}`;
+    }
+    if (p.total) return p.page == null ? `Position inconnue sur ${p.total} pages` : `Page ${Math.round(p.page)} sur ${p.total} · ${Math.floor(p.percent)} %`;
+    return p.page == null ? 'Position inconnue' : `Page ${p.page} · nombre de pages inconnu`;
+  }
+  const formatPill = (b) => `<span class="pill format">${E.FORMATS[E.formatOf(b)]}</span>`;
+  /* « 120 pages », précédé de ≈ quand des équivalents estimés sont comptés */
+  const pagesText = (v, est) => (est > 0 ? '≈ ' : '') + plural(v, 'page');
+  const estHint = (total, est) => (est > 0 ? (Math.round(total - est) > 0 ? `dont ≈ ${nf(0).format(est)} estimées (ebooks)` : 'équivalents estimés (ebooks)') : '');
+  const digiText = (v) => plural(v, 'page numérique', 'pages numériques');
+  /* Dès qu'un livre numérique existe, les pages sont qualifiées « papier » ou « numériques ». */
+  const hasDigital = () => Object.values(root.BT.App.st.books).some((b) => E.formatOf(b) === 'digital' || b.digitalPages);
+  document.addEventListener('input', (ev) => {
+    if (!ev.target.matches('[data-percent]')) return;
+    const echo = ev.target.parentElement.querySelector('.echo');
+    if (echo) echo.textContent = percentEcho(ev.target.value, Number(ev.target.dataset.total));
+  });
+
   document.addEventListener('change', (ev) => {
     const t = ev.target;
     if (t.matches('[data-time]')) t.value = normalizeTime(t.value);
@@ -313,7 +359,7 @@
     App.renderBanner();
     App.tick();
   };
-  App.precomputed = () => App.pre || (App.pre = E.precompute(App.st));
+  App.precomputed = (format) => (format && format !== 'all' ? E.precompute(App.st, format) : App.pre || (App.pre = E.precompute(App.st)));
 
   /* Le chronomètre affiché est recalculé à partir des horodatages enregistrés. */
   let lastDay = today();
@@ -350,5 +396,5 @@
     if (App.ready) App.ready();
   };
 
-  Object.assign(root.BT, { U: { esc, num, dur, clock, date, dateLong, dateShort, dateObj, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, INSUF } });
+  Object.assign(root.BT, { U: { esc, num, dur, clock, date, dateLong, dateShort, dateObj, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText, formatPill, pagesText, estHint, digiText, hasDigital, INSUF } });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

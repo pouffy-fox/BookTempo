@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
   const { E, App, Charts: C } = root.BT;
-  const { esc, num, dur, date, dateLong, dateShort, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, INSUF } = root.BT.U;
+  const { esc, num, dur, date, dateLong, dateShort, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, percentInput, pctText, positionText, formatPill, pagesText, estHint, digiText, hasDigital, INSUF } = root.BT.U;
   const books = () => Object.values(App.st.books);
   const label = E.STATUS_LABEL;
   const authors = (b) => (b.authors.length ? b.authors.join(', ') : 'Auteur non renseigné');
@@ -10,20 +10,41 @@
   const pct = (v) => (v == null ? '—' : Math.floor(v) + ' %');
   const speedText = (v) => (v == null ? INSUF : num(v, 1) + ' p./h');
   const durS = (ms) => dur(ms, INSUF);
-  const pagesRange = (s) => (s.pageStart == null && s.pageEnd == null ? 'pages inconnues' : `p. ${s.pageStart == null ? '?' : s.pageStart} → ${s.pageEnd == null ? '?' : s.pageEnd}`);
   const timeRange = (s) => (s.startTime || s.endTime ? `${s.startTime || '?'} – ${s.endTime || '?'}` : 'heures inconnues');
+
+  /* Progression d'une session, dans son unité d'origine */
+  function sessionProgress(s) {
+    const b = App.st.books[s.bookId], parts = [], format = E.sessionFormat(App.st, s);
+    const est = E.estPagesOf(s, b), estText = () => `≈ ${plural(est, 'page papier', 'pages papier')}`;
+    if (E.unitOf(s) === 'percent') {
+      const d = E.pctDelta(s);
+      const at = (v) => (v == null ? '?' : pctText(v));
+      parts.push(s.pctStart == null && s.pctEnd == null ? 'progression inconnue' : `${at(s.pctStart)} → ${at(s.pctEnd)}`);
+      if (d !== null) parts.push(`+${num(d, 2)} ${d >= 2 ? 'points' : 'point'}`);
+      if (est !== null) parts.push(estText());
+      if (d !== null && s.durationMs > 0) parts.push(`${num(E.speed(d, s.durationMs), 1)} %/h`);
+    } else {
+      const digital = format === 'digital', n = digital ? E.digitalOf(s, b) : E.pagesOf(s, b);
+      parts.push(s.pageStart == null && s.pageEnd == null ? (digital ? 'pages numériques inconnues' : 'pages inconnues') : `${digital ? 'p. num.' : 'p.'} ${s.pageStart == null ? '?' : s.pageStart} → ${s.pageEnd == null ? '?' : s.pageEnd}`);
+      if (n !== null) parts.push(digital ? digiText(n) : plural(n, 'page'));
+      if (digital && n !== null) { const share = E.sharePctOf(s, b); if (share !== null) parts.push(`+${num(share, 2)} %`); }
+      if (est !== null) parts.push(estText());
+      if (n !== null && s.durationMs > 0) parts.push(`${num(E.speed(n, s.durationMs), 1)} ${digital ? 'p. num./h' : 'p./h'}`);
+    }
+    if (b && format !== E.formatOf(b)) parts.push(`sur ${E.FORMATS[format].toLowerCase()}`);
+    return parts.join(' · ');
+  }
 
   function sessionRow(s, opts = {}) {
     const b = App.st.books[s.bookId];
-    const p = E.pagesOf(s), multi = s.parts.length > 1;
+    const known = E.pagesOf(s, b) !== null || E.digitalOf(s, b) !== null || E.pctDelta(s) !== null, multi = s.parts.length > 1;
     const part = opts.day && multi ? s.parts.find((x) => x.d === opts.day) : null;
-    const sp = p !== null && s.durationMs > 0 ? E.speed(p, s.durationMs) : null;
     return `<li><button type="button" class="row session" data-act="edit-session" data-id="${s.id}">
       <span class="grow">
         ${opts.title && b ? `<strong>${esc(b.title)}</strong>` : `<strong>${esc(opts.day ? timeRange(s) : dateShort(s.date) + ' ' + s.date.slice(0, 4))}</strong>`}
         <span class="sub">${opts.day && !opts.title ? '' : opts.title && !opts.day ? esc(dateShort(s.date)) + ' · ' + esc(timeRange(s)) : esc(timeRange(s))}${opts.title && opts.day ? '' : ''}</span>
-        <span class="sub">${esc(pagesRange(s))}${p !== null ? ` · ${plural(p, 'page')}` : ''}${sp !== null ? ` · ${esc(num(sp, 1))} p./h` : ''}</span>
-        ${multi ? `<span class="flag">À cheval sur minuit${part && part.ms != null ? ` : ${esc(dur(part.ms))} ce jour-là${s.estimated ? ' (estimation au prorata)' : ''}` : s.estimated ? ' : temps réparti au prorata' : ''}${p !== null ? ' · pages non réparties entre les jours' : ''}</span>` : ''}
+        <span class="sub">${esc(sessionProgress(s))}</span>
+        ${multi ? `<span class="flag">À cheval sur minuit${part && part.ms != null ? ` : ${esc(dur(part.ms))} ce jour-là${s.estimated ? ' (estimation au prorata)' : ''}` : s.estimated ? ' : temps réparti au prorata' : ''}${known ? (E.unitOf(s) === 'percent' ? ' · progression non répartie entre les jours' : ' · pages non réparties entre les jours') : ''}</span>` : ''}
         ${s.note ? `<span class="sub note-text">${esc(s.note)}</span>` : ''}
       </span>
       <span class="side">${esc(dur(s.durationMs, 'Durée inconnue'))}${icon('edit')}</span></button></li>`;
@@ -31,13 +52,14 @@
 
   function timerCard(a) {
     const b = App.st.books[a.bookId];
-    const paused = E.isPaused(a), ending = !!a.endRequestedMs;
+    const paused = E.isPaused(a), ending = !!a.endRequestedMs, percent = E.unitOf(a) === 'percent';
+    const from = percent ? (a.pctStart == null ? 'Départ inconnu' : 'Départ ' + pctText(a.pctStart)) : `Départ page ${(a.format || E.formatOf(b)) === 'digital' ? 'numérique ' : ''}${a.pageStart}`;
     return `<section class="timer-card ${paused || ending ? 'paused' : ''}">
-      <div class="timer-book">${cover(b, 'sm')}<div><strong>${esc(b.title)}</strong><span class="sub">Départ page ${a.pageStart} · commencé à ${E.timeStr(a.segments[0][0])}${E.dateStr(a.segments[0][0]) !== today() ? ' le ' + date(E.dateStr(a.segments[0][0])) : ''}</span></div></div>
+      <div class="timer-book">${cover(b, 'sm')}<div><strong>${esc(b.title)}</strong><span class="sub">${from} · commencé à ${E.timeStr(a.segments[0][0])}${E.dateStr(a.segments[0][0]) !== today() ? ' le ' + date(E.dateStr(a.segments[0][0])) : ''}</span></div></div>
       <p class="timer" data-timer>${root.BT.U.clock(E.elapsed(a))}</p>
-      <p class="timer-state">${ending ? 'Arrêté, en attente de la page atteinte' : paused ? 'En pause' : 'Lecture en cours'}</p>
+      <p class="timer-state">${ending ? `Arrêté, en attente ${percent ? 'du pourcentage atteint' : 'de la page atteinte'}` : paused ? 'En pause' : 'Lecture en cours'}</p>
       <div class="timer-actions">
-        ${ending ? `<button class="btn primary big" data-act="finish-session">Saisir la page atteinte</button><button class="btn ghost" data-act="unfinish">Revenir à la session</button>`
+        ${ending ? `<button class="btn primary big" data-act="finish-session">Saisir ${percent ? 'le pourcentage atteint' : 'la page atteinte'}</button><button class="btn ghost" data-act="unfinish">Revenir à la session</button>`
       : `<button class="btn big ${paused ? 'primary' : 'soft'}" data-act="${paused ? 'resume' : 'pause'}">${icon(paused ? 'play' : 'pause')}${paused ? 'Reprendre' : 'Pause'}</button>
          <button class="btn big ${paused ? 'soft' : 'primary'}" data-act="finish-session">${icon('stop')}Terminer</button>`}
       </div>
@@ -50,8 +72,9 @@
     const list = E.goalProgress(App.precomputed(), E.goalsOf(App.st), today());
     if (!list.length) return '<p class="muted">Aucun objectif actif. Ils sont entièrement facultatifs.</p><button class="btn ghost" data-act="goals">Définir des objectifs</button>';
     return `<ul class="goals">${list.map((g) => {
+      const label = g.metric === 'pages' && hasDigital() ? g.label.replace('Pages', 'Pages papier') : g.label;
       const f = (v) => (g.metric === 'minutes' ? dur(v * E.MIN) : plural(v, g.metric === 'pages' ? 'page' : 'livre'));
-      return `<li><div class="line"><span>${esc(g.label)}</span><span>${esc(f(g.done))} / ${esc(f(g.target))}</span></div>${progressBar(g.percent, g.label)}${g.done >= g.target ? '<small class="ok">Objectif atteint</small>' : ''}</li>`;
+      return `<li><div class="line"><span>${esc(label)}</span><span>${esc(f(g.done))} / ${esc(f(g.target))}</span></div>${progressBar(g.percent, label)}${g.estimated > 0 ? `<small class="muted">dont ≈ ${esc(plural(g.estimated, 'page estimée', 'pages estimées'))} (ebooks)</small> ` : ''}${g.uncounted > 0 ? `<small class="muted">${esc(digiText(g.uncounted))} sans équivalent papier, non ${g.uncounted >= 2 ? 'comptées' : 'comptée'}</small> ` : ''}${g.done >= g.target ? '<small class="ok">Objectif atteint</small>' : ''}</li>`;
     }).join('')}</ul><button class="btn ghost" data-act="goals">Modifier les objectifs</button>`;
   }
 
@@ -77,14 +100,16 @@
         <button class="btn primary big" data-act="add-menu">${icon('plus')}Ajouter un livre</button><button class="btn link" data-act="import">Importer une sauvegarde</button></section>`;
       return { title: 'BookTempo', html };
     }
-    html += `<section><h2>Aujourd’hui</h2><div class="stats three">
-      ${stat('Pages', String(day.pages || 0), day.excludedCross ? `+ ${day.excludedCross} p. à cheval sur minuit` : '')}
+    const digi = day.digi !== null || day.excludedDigi > 0;
+    html += `<section><h2>Aujourd’hui</h2><div class="stats${digi ? '' : ' three'}">
+      ${stat(hasDigital() ? 'Pages papier' : 'Pages', day.pages === null && (day.noRef || digi) ? 'Inconnu' : (day.pagesEst > 0 ? '≈ ' : '') + num(day.pages || 0), [estHint(day.pages, day.pagesEst), day.noRef ? 'lecture numérique sans équivalent papier non comptée' : '', day.excludedCross ? `+ ${num(day.excludedCross)} p. à cheval sur minuit` : ''].filter(Boolean).join(' · '))}
+      ${digi ? stat('Pages numériques', num(day.digi || 0), day.excludedDigi ? `+ ${num(day.excludedDigi)} à cheval sur minuit` : '') : ''}
       ${stat('Lecture', dur(day.ms || 0))}
       ${stat('Série', plural(day.streak, 'jour'), day.streak && !pre.days.has(t) ? 'à poursuivre aujourd’hui' : '')}</div></section>`;
     html += `<section><div class="head"><h2>En cours</h2><button class="btn small ghost" data-act="add-menu">${icon('plus')}Ajouter</button></div>`;
     html += reading.length ? `<ul class="list">${reading.map((b) => {
       const p = E.progressOf(st, b);
-      return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${p.total ? `Page ${p.page} sur ${p.total} · ${pct(p.percent)}` : `Page ${p.page ?? 0} · nombre de pages inconnu`}</span></span></a>
+      return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${esc(positionText(p))}</span><span class="sub">${formatPill(b)}</span></span></a>
         ${a ? '' : `<button class="btn round primary" data-act="read-book" data-id="${b.id}" aria-label="Lire ${esc(b.title)}">${icon('play')}</button>`}</li>`;
     }).join('')}</ul>` : '<p class="muted">Aucun livre en cours. Choisissez-en un dans la bibliothèque.</p>';
     html += '</section><section><h2>Objectifs</h2>' + goalsBlock() + '</section>';
@@ -99,7 +124,7 @@
     const f = App.ui.lib, q = E.norm(f.q);
     let list = books().filter((b) => (f.status === 'all' || b.status === f.status) &&
       (!q || E.norm([b.title, b.authors.join(' '), b.series, b.genres.join(' '), b.isbn].join(' ')).includes(q)) &&
-      (!f.genre || b.genres.includes(f.genre)) && (!f.series || b.series === f.series) && (!f.author || b.authors.includes(f.author)));
+      (!f.format || E.formatOf(b) === f.format) && (!f.genre || b.genres.includes(f.genre)) && (!f.series || b.series === f.series) && (!f.author || b.authors.includes(f.author)));
     const key = {
       title: (b) => b.title, author: (b) => b.authors[0] || '', genre: (b) => b.genres[0] || '', series: (b) => (b.series ? b.series + ' ' + String(b.volume || '').padStart(5, '0') : ''),
       added: (b) => b.addedAt, read: lastDate, published: (b) => (b.publishedDate.match(/\d{4}(-\d\d){0,2}/) || [''])[0], progress: (b) => E.progressOf(App.st, b).percent,
@@ -114,7 +139,7 @@
     return `<p class="count">${plural(list.length, 'livre')}</p><ul class="list">${list.map(({ b }) => {
       const p = E.progressOf(App.st, b);
       return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${seriesText(b) ? `<span class="sub">${esc(seriesText(b))}</span>` : ''}
-        <span class="sub"><span class="pill ${b.status}">${label[b.status]}</span> ${b.rating ? '★'.repeat(b.rating) : ''}</span>${b.status !== 'to_read' && p.percent != null ? progressBar(p.percent) : ''}</span></a></li>`;
+        <span class="sub"><span class="pill ${b.status}">${label[b.status]}</span> ${formatPill(b)} ${b.rating ? '★'.repeat(b.rating) : ''}</span>${b.status !== 'to_read' && p.percent != null ? progressBar(p.percent) : ''}${b.status !== 'to_read' && p.format === 'digital' && p.percent != null ? `<span class="sub">${esc(positionText(p))}</span>` : ''}</span></a></li>`;
     }).join('')}</ul>`;
   }
   App.views.bibliotheque = () => {
@@ -122,14 +147,15 @@
     const uniq = (get) => [...new Set(all.flatMap(get).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
     const sel = (name, text, values) => `<label class="field"><span>${text}</span><select data-change="lib-filter" data-key="${name}" id="lib-${name}">${options([['', 'Tous'], ...values.map((v) => [v, v])], f[name])}</select></label>`;
     const chips = [['all', `Tous ${all.length}`], ...E.STATUS.map((s) => [s, `${{ to_read: 'À lire', reading: 'En cours', finished: 'Terminés', paused: 'En pause', abandoned: 'Abandonnés' }[s]} ${all.filter((b) => b.status === s).length}`])];
-    const nf = [f.genre, f.series, f.author].filter(Boolean).length;
+    const nf = [f.format, f.genre, f.series, f.author].filter(Boolean).length;
+    const formats = `<label class="field"><span>Format</span><select data-change="lib-filter" data-key="format" id="lib-format">${options([['', 'Tous'], ...Object.entries(E.FORMATS)], f.format || '')}</select></label>`;
     return { title: 'Bibliothèque', html: `
       <div class="toolbar"><input type="search" id="lib-q" data-input="lib-q" value="${esc(f.q)}" placeholder="Titre, auteur, saga, genre, ISBN" aria-label="Rechercher dans la bibliothèque"><button class="btn primary" data-act="add-menu">${icon('plus')}Ajouter</button></div>
       ${segmented('lib-status', chips, f.status, 'Statut')}
       <div class="toolbar"><select id="lib-sort" data-change="lib-sort" aria-label="Trier par">${options([['added', 'Date d’ajout'], ['read', 'Date de lecture'], ['published', 'Date de publication'], ['title', 'Titre'], ['author', 'Auteur'], ['genre', 'Genre'], ['series', 'Saga'], ['progress', 'Progression']], f.sort)}</select>
         <button class="btn ghost" data-act="lib-dir" aria-label="Inverser l’ordre">${icon('sort')}${f.dir === 'asc' ? 'Croissant' : 'Décroissant'}</button></div>
       <details class="filters" ${f.open || nf ? 'open' : ''}><summary data-act="lib-toggle">Filtres${nf ? ` (${nf})` : ''}</summary>
-        ${sel('genre', 'Genre', uniq((b) => b.genres))}${sel('series', 'Saga', uniq((b) => [b.series]))}${sel('author', 'Auteur', uniq((b) => b.authors))}
+        ${formats}${sel('genre', 'Genre', uniq((b) => b.genres))}${sel('series', 'Saga', uniq((b) => [b.series]))}${sel('author', 'Auteur', uniq((b) => b.authors))}
         ${nf ? '<button class="btn link" data-act="lib-clear">Effacer les filtres</button>' : ''}</details>
       <div id="lib-list">${libraryList()}</div>` };
   };
@@ -139,7 +165,7 @@
   App.actions['lib-status'] = (el) => { App.ui.lib.status = el.dataset.v; App.render(); };
   App.actions['lib-dir'] = () => { App.ui.lib.dir = App.ui.lib.dir === 'asc' ? 'desc' : 'asc'; App.render(); };
   App.actions['lib-toggle'] = (el) => { const d = el.parentElement; d.open = !d.open; App.ui.lib.open = d.open; };
-  App.actions['lib-clear'] = () => { Object.assign(App.ui.lib, { genre: '', series: '', author: '', open: false }); App.render(); };
+  App.actions['lib-clear'] = () => { Object.assign(App.ui.lib, { format: '', genre: '', series: '', author: '', open: false }); App.render(); };
 
   /* ---------- Fiche d'un livre ---------- */
   const cycleName = (c, i) => `Lecture ${i + 1} · ${label[c.status].toLowerCase()}${c.endDate ? ' le ' + date(c.endDate) : c.startDate ? ' depuis le ' + date(c.startDate) : ''}`;
@@ -147,13 +173,15 @@
 
   function bookOverview(b) {
     const p = E.progressOf(App.st, b);
-    const rows = [['Genre', b.genres.join(', ')], ['Éditeur', b.publisher], ['Publication', E.isDate(b.publishedDate) ? date(b.publishedDate) : b.publishedDate], ['Saga', seriesText(b)], ['ISBN', b.isbn], ['Pages', b.pages], ['Ajouté le', date(E.dateStr(b.addedAt))]];
+    const rows = [['Genre', b.genres.join(', ')], ['Éditeur', b.publisher], ['Publication', E.isDate(b.publishedDate) ? date(b.publishedDate) : b.publishedDate], ['Saga', seriesText(b)], ['ISBN', b.isbn], ['Format', E.FORMATS[E.formatOf(b)]], ...(E.formatOf(b) === 'digital' ? [['Suivi', E.usesPercent(b) ? 'En pourcentage' : 'En pages numériques'], ['Pages édition papier', b.pages], ['Pages édition numérique', b.digitalPages]] : [['Pages', b.pages], ...(b.digitalPages ? [['Pages édition numérique', b.digitalPages]] : [])]), ['Ajouté le', date(E.dateStr(b.addedAt))]];
     return `<section><h2>Mon avis</h2><div class="stars" role="group" aria-label="Note sur 5">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-act="rate" data-id="${b.id}" data-v="${n}" aria-label="${n} sur 5" aria-pressed="${b.rating >= n}">★</button>`).join('')}<span class="sub">${b.rating ? b.rating + ' / 5' : 'Pas encore noté'}</span></div>
       <textarea id="review" rows="5" data-input="review" data-id="${b.id}" placeholder="Ce que vous avez pensé de ce livre" aria-label="Avis personnel">${esc(b.review)}</textarea><small class="muted">Enregistré automatiquement.</small></section>
       ${b.summary ? `<section><h2>Résumé</h2><p class="summary">${esc(b.summary)}</p></section>` : ''}
       <section><h2>Informations</h2><dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v ? esc(v) : '<span class="muted">Non renseigné</span>'}</dd></div>`).join('')}</dl>
       <div class="actions"><button class="btn ghost" data-act="edit-book" data-id="${b.id}">${icon('edit')}Modifier la fiche</button><button class="btn ghost danger-text" data-act="delete-book" data-id="${b.id}">Supprimer le livre</button></div></section>
-      ${p.total ? '' : '<p class="note warn">Indiquez le nombre de pages pour suivre la progression et estimer le temps restant.</p>'}`;
+      ${E.formatOf(b) === 'paper' ? (p.total ? '' : '<p class="note warn">Indiquez le nombre de pages pour suivre la progression et estimer le temps restant.</p>')
+      : !E.usesPercent(b) && !b.digitalPages ? '<p class="note warn">Indiquez le nombre de pages de l’édition numérique pour obtenir le pourcentage et le temps restant.</p>'
+        : !b.pages ? '<p class="note">Ajoutez le nombre de pages de l’édition papier pour voir des équivalents en pages papier. Le reste du suivi fonctionne sans lui.</p>' : ''}`;
   }
   function bookStatsView(b) {
     const cycles = E.cyclesOf(App.st, b.id);
@@ -166,32 +194,93 @@
     const etaText = b.status === 'finished' ? 'Terminé' : s.eta ? '≈ ' + date(s.eta.date) : INSUF;
     const chrono = s.sessions.slice(-30);
     const short = (d) => d.slice(8) + '/' + d.slice(5, 7);
-    return `${cycles.length > 1 ? `<label class="field"><span>Lecture affichée</span><select id="book-scope" data-change="book-scope">${options([...cycles.map((c, i) => [c.id, cycleName(c, i)]), ['all', 'Toutes les lectures']], scope)}</select></label>` : ''}
+    const percent = E.usesPercent(b), est = s.pagesEst > 0, approx = (v) => (est ? '≈ ' : '') + num(v);
+    const point = (x, value) => ({ label: short(x.date), tip: date(x.date) + ' ' + (x.startTime || ''), value });
+    const rate = (v) => (v == null ? INSUF : num(v, 2) + ' %/h');
+    const finished = b.status === 'finished';
+    const dates = `${stat('Début', date(s.startDate))}${stat('Fin', date(s.endDate, scope !== 'all' && s.cycles[0] && s.cycles[0].status === 'finished' ? 'Inconnue' : 'Pas encore'))}
+        ${stat('Jours du début à la fin', s.spanDays == null ? INSUF : String(s.spanDays), 'dates incluses')}${stat('Jours de lecture', s.readingDays == null ? 'Inconnu' : (s.readingDaysPartial ? 'au moins ' : '') + s.readingDays)}`;
+    const times = `${stat('Temps total', s.totalMs == null ? 'Inconnu' : dur(s.totalMs))}${stat('Sessions', countText)}
+        ${stat('Durée moyenne', durS(s.avgMs))}`;
+    const extremes = `${stat('Plus longue', durS(s.maxMs))}${stat('Plus courte', durS(s.minMs))}`;
+    const durations = C.bars('Durée par session (minutes)', chrono.map((x) => point(x, x.durationMs == null ? null : x.durationMs / E.MIN)), (v) => dur(v * E.MIN), (v) => num(v), 'Session');
+    const evolution = C.line('Évolution de la progression (%)', s.positions.slice(-30).map((x) => point(x.session, x.pct)), (v) => pctText(v), (v) => num(v), 'Session');
+    const eta = (amount) => stat('Fin estimée', etaText, s.eta ? `${num(s.eta.perDay, 1)} ${amount}/jour sur ${plural(s.eta.window, 'jour')}` : finished ? '' : 'au moins 2 jours de lecture sur les 30 derniers');
+    const picker = cycles.length > 1 ? `<label class="field"><span>Lecture affichée</span><select id="book-scope" data-change="book-scope">${options([...cycles.map((c, i) => [c.id, cycleName(c, i)]), ['all', 'Toutes les lectures']], scope)}</select></label>` : '';
+    if (percent) {
+      const pages = b.pages || s.pagesRead != null;
+      const digiStat = s.digiRead == null ? '' : stat('Pages numériques lues', num(s.digiRead), 'saisies en pages');
+      return `${picker}
+      <p class="sub">Ebook suivi en pourcentage.${b.pages ? ` Les pages précédées de ≈ sont des équivalents estimés, sur une édition papier de ${b.pages} pages.` : ''}</p>
       <h3>Progression</h3><div class="stats">
-        ${stat('Pages du livre', b.pages ? String(b.pages) : 'Inconnu')}${stat('Pages lues', s.pagesRead == null ? 'Inconnu' : String(s.pagesRead))}
-        ${stat('Pages restantes', b.status === 'finished' ? '0' : s.remaining == null ? INSUF : String(s.remaining), 'lecture actuelle')}${stat('Progression', s.percent == null ? INSUF : pct(s.percent), 'lecture actuelle')}
-        ${stat('Début', date(s.startDate))}${stat('Fin', date(s.endDate, scope !== 'all' && s.cycles[0] && s.cycles[0].status === 'finished' ? 'Inconnue' : 'Pas encore'))}
-        ${stat('Jours du début à la fin', s.spanDays == null ? INSUF : String(s.spanDays), 'dates incluses')}${stat('Jours de lecture', s.readingDays == null ? 'Inconnu' : (s.readingDaysPartial ? 'au moins ' : '') + s.readingDays)}</div>
+        ${stat('Pourcentage actuel', s.percent == null ? INSUF : pctText(s.percent), 'lecture actuelle')}${stat('Pourcentage restant', s.remainingPct == null ? INSUF : pctText(s.remainingPct), finished ? 'livre terminé' : 'lecture actuelle')}
+        ${pages ? `${stat('Pages papier lues', s.pagesRead == null ? INSUF : approx(s.pagesRead), estHint(s.pagesRead, s.pagesEst))}${stat('Pages papier restantes', s.remaining == null ? INSUF : (finished ? '' : '≈ ') + num(s.remaining), finished ? '' : 'estimation')}${stat('Pages édition papier', b.pages ? String(b.pages) : 'Inconnu')}` : ''}${digiStat}
+        ${dates}</div>
       <h3>Temps et sessions</h3><div class="stats">
-        ${stat('Temps total', s.totalMs == null ? 'Inconnu' : dur(s.totalMs))}${stat('Sessions', countText)}
-        ${stat('Durée moyenne', durS(s.avgMs))}${stat('Pages par session', num(s.avgPages, 1))}
-        ${stat('Plus longue', durS(s.maxMs))}${stat('Plus courte', durS(s.minMs))}</div>
+        ${times}${stat('Progression par session', s.avgPct == null ? INSUF : num(s.avgPct, 2) + (s.avgPct >= 2 ? ' points' : ' point'), 'en moyenne')}
+        ${extremes}</div>
       <h3>Vitesse</h3><div class="stats">
-        ${stat('Pages par heure', num(s.pph, 1), 'moyenne pondérée')}${stat('Pages par minute', num(s.ppm, 2))}
+        ${stat('Progression par heure', rate(s.pctPerHour), 'pondérée par le temps')}${stat('Temps pour lire 1 %', durS(s.msPerPct))}
+        ${b.pages || s.pph != null ? stat('Pages papier par heure', s.pph == null ? INSUF : approx(Math.round(s.pph * 10) / 10), est ? 'équivalent estimé' : '') : ''}
+        ${stat('Temps restant', left, s.remainingMs != null ? `à ${num(s.bookPctPerHour, 2)} %/h` : '')}${eta('%')}</div>
+      ${evolution}
+      ${C.line('Vitesse par session (%/h)', s.pctSpeeds.slice(-30).map((x) => point(x.session, x.value)), rate, (v) => num(v, v < 4 ? 1 : 0), 'Session')}
+      ${C.bars('Progression par session (points de %)', chrono.map((x) => point(x, E.sharePctOf(x, b))), (v) => pctText(v), (v) => num(v, v < 4 ? 1 : 0), 'Session')}
+      ${durations}`;
+    }
+    if (E.formatOf(b) === 'digital') {
+      const eq = s.eq, perPage = s.dph > 0 ? dur((3600 / s.dph) * 1000) : INSUF;
+      const byShare = s.remainingPct != null && s.bookPctPerHour > 0;
+      const dRate = (v) => (v == null ? INSUF : num(v, 1) + ' p. num./h');
+      return `${picker}
+      <p class="sub">Ebook suivi en pages numériques.${b.pages ? ' Les valeurs précédées de ≈ sont des équivalents papier estimés.' : ''}</p>
+      <h3>Progression</h3><div class="stats">
+        ${stat('Progression', s.percent == null ? INSUF : pctText(s.percent), 'lecture actuelle')}${stat('Pages édition numérique', b.digitalPages ? String(b.digitalPages) : 'Inconnu')}
+        ${stat('Pages numériques lues', s.digiRead == null ? 'Inconnu' : num(s.digiRead))}${stat('Pages numériques restantes', finished ? '0' : s.remaining == null ? INSUF : num(s.remaining), 'lecture actuelle')}
+        ${stat('Pages édition papier', b.pages ? String(b.pages) : 'Inconnu')}${eq || s.pagesRead != null ? `${stat('Équivalent papier lu', s.pagesRead == null ? INSUF : approx(s.pagesRead), estHint(s.pagesRead, s.pagesEst))}${stat('Équivalent papier restant', !eq || eq.remaining == null ? INSUF : (finished ? '' : '≈ ') + num(eq.remaining), finished ? '' : 'estimation')}` : ''}
+        ${dates}</div>
+      <h3>Temps et sessions</h3><div class="stats">
+        ${times}${stat('Pages numériques par session', num(s.avgDigi, 1))}
+        ${extremes}</div>
+      <h3>Vitesse</h3><div class="stats">
+        ${stat('Pages numériques par heure', s.dph == null ? INSUF : num(s.dph, 1), 'pondérée par le temps')}${stat('Temps par page numérique', perPage)}
+        ${stat('Vitesse maximale', dRate(s.maxDph), 'sessions d’au moins 1 min')}${stat('Vitesse minimale', dRate(s.minDph))}
+        ${stat('Progression par heure', rate(s.pctPerHour))}${b.pages || s.pph != null ? stat('Équivalent papier par heure', s.pph == null ? INSUF : approx(Math.round(s.pph * 10) / 10), 'estimation') : ''}
+        ${stat('Temps restant', left, s.remainingMs == null || finished ? '' : byShare ? `à ${num(s.bookPctPerHour, 2)} %/h` : `à ${num(s.dph, 1)} p. num./h`)}${eta('p. num.')}</div>
+      ${evolution}
+      ${C.line('Vitesse par session (p. num./h)', s.digiSpeeds.slice(-30).map((x) => point(x.session, x.pph)), dRate, (v) => num(v), 'Session')}
+      ${C.bars('Pages numériques par session', chrono.map((x) => point(x, E.digitalOf(x, b))), digiText, (v) => num(v), 'Session')}
+      ${durations}`;
+    }
+    const mixed = s.sessions.some((x) => E.unitOf(x) === 'percent' || E.sessionFormat(App.st, x) === 'digital');
+    return `${picker}
+      ${est ? '<p class="sub">Certaines pages (≈) sont des équivalents papier estimés de lectures numériques.</p>' : ''}
+      <h3>Progression</h3><div class="stats">
+        ${stat('Pages du livre', b.pages ? String(b.pages) : 'Inconnu')}${stat('Pages lues', s.pagesRead == null ? 'Inconnu' : approx(s.pagesRead), estHint(s.pagesRead, s.pagesEst))}
+        ${stat('Pages restantes', finished ? '0' : s.remaining == null ? INSUF : num(s.remaining), 'lecture actuelle')}${stat('Progression', s.percent == null ? INSUF : pct(s.percent), 'lecture actuelle')}
+        ${s.digiRead == null ? '' : stat('Pages numériques lues', num(s.digiRead), 'comptées à part')}
+        ${dates}</div>
+      <h3>Temps et sessions</h3><div class="stats">
+        ${times}${stat('Pages par session', num(s.avgPages, 1))}
+        ${extremes}</div>
+      <h3>Vitesse</h3><div class="stats">
+        ${stat('Pages par heure', num(s.pph, 1), est ? 'estimations comprises' : 'moyenne pondérée')}${stat('Pages par minute', num(s.ppm, 2))}
         ${stat('Temps par page', s.secPerPage == null ? INSUF : dur(s.secPerPage * 1000))}${stat('Vitesse maximale', speedText(s.maxSpeed), 'sessions d’au moins 1 min')}
         ${stat('Vitesse minimale', speedText(s.minSpeed))}${stat('Temps restant', left, s.remainingMs != null ? `à ${num(s.bookPph, 1)} p./h` : '')}
-        ${stat('Fin estimée', etaText, s.eta ? `${num(s.eta.perDay, 1)} p./jour sur ${plural(s.eta.window, 'jour')}` : b.status === 'finished' ? '' : 'au moins 2 jours de lecture sur les 30 derniers')}</div>
-      ${C.line('Vitesse par session (p./h)', s.speeds.slice(-30).map((x) => ({ label: short(x.session.date), tip: date(x.session.date) + ' ' + (x.session.startTime || ''), value: x.pph })), (v) => num(v, 1) + ' p./h', (v) => num(v), 'Session')}
-      ${C.bars('Pages par session', chrono.map((x) => ({ label: short(x.date), tip: date(x.date) + ' ' + (x.startTime || ''), value: E.pagesOf(x) })), (v) => plural(v, 'page'), (v) => num(v), 'Session')}
-      ${C.bars('Durée par session (minutes)', chrono.map((x) => ({ label: short(x.date), tip: date(x.date) + ' ' + (x.startTime || ''), value: x.durationMs == null ? null : x.durationMs / E.MIN })), (v) => dur(v * E.MIN), (v) => num(v), 'Session')}`;
+        ${eta('p.')}</div>
+      ${mixed ? evolution : ''}
+      ${C.line('Vitesse par session (p./h)', s.speeds.slice(-30).map((x) => point(x.session, x.pph)), (v) => num(v, 1) + ' p./h', (v) => num(v), 'Session')}
+      ${C.bars('Pages par session', chrono.map((x) => point(x, E.anyPagesOf(x, b))), (v) => plural(v, 'page'), (v) => num(v), 'Session')}
+      ${durations}`;
   }
   function bookHistory(b) {
     const cycles = E.cyclesOf(App.st, b.id);
     return `<div class="actions"><button class="btn primary" data-act="add-session" data-id="${b.id}">${icon('plus')}Session passée</button><button class="btn ghost" data-act="old-reading" data-id="${b.id}">Ancienne lecture</button></div>
       ${cycles.length ? cycles.map((c, i) => ({ c, i })).reverse().map(({ c, i }) => {
         const own = E.sessionsOfCycle(App.st, c.id).reverse(), d = c.declared;
-        return `<section class="cycle"><div class="head"><div><h3>${esc(cycleName(c, i))}</h3><span class="sub">Début : ${date(c.startDate)} · Fin : ${date(c.endDate, c.status === 'finished' ? 'inconnue' : '—')}</span></div><button class="btn small ghost" data-act="edit-cycle" data-id="${c.id}">Modifier</button></div>
-          ${d ? `<p class="declared">Totaux saisis pour cette lecture : ${d.pages == null ? 'pages inconnues' : plural(d.pages, 'page')} · ${d.durationMs == null ? 'temps inconnu' : dur(d.durationMs)} · ${d.sessions == null ? 'nombre de sessions inconnu' : plural(d.sessions, 'session')}</p>` : ''}
+        const total = d && (d.pages != null ? (d.unit === 'digital' ? digiText(d.pages) : plural(d.pages, 'page')) : d.pct != null ? `${pctText(d.pct)} lus` : E.usesPercent(b) ? 'progression inconnue' : 'pages inconnues');
+        return `<section class="cycle"><div class="head"><div><h3>${esc(cycleName(c, i))}</h3><span class="sub">Début : ${date(c.startDate)} · Fin : ${date(c.endDate, c.status === 'finished' ? 'inconnue' : '—')} · ${E.FORMATS[E.cycleFormat(App.st, c)]}</span></div><button class="btn small ghost" data-act="edit-cycle" data-id="${c.id}">Modifier</button></div>
+          ${d ? `<p class="declared">Totaux saisis pour cette lecture : ${total} · ${d.durationMs == null ? 'temps inconnu' : dur(d.durationMs)} · ${d.sessions == null ? 'nombre de sessions inconnu' : plural(d.sessions, 'session')}</p>` : ''}
           ${own.length ? `<ul class="list">${own.map((s) => sessionRow(s)).join('')}</ul>` : '<p class="muted">Aucune session détaillée.</p>'}</section>`;
       }).join('') : '<p class="muted">Aucune lecture enregistrée.</p>'}`;
   }
@@ -200,13 +289,13 @@
     if (!b) return { title: 'Livre', html: '<p class="muted">Ce livre n’existe plus.</p><a class="btn primary" href="#bibliotheque">Retour à la bibliothèque</a>' };
     const p = E.progressOf(App.st, b), a = E.activeOf(App.st), tab = App.ui.bookTab;
     return { title: 'Fiche du livre', html: `
-      <div class="book-head">${cover(b, 'lg')}<div><h2>${esc(b.title)}</h2><p>${esc(authors(b))}</p>${seriesText(b) ? `<p class="sub">${esc(seriesText(b))}</p>` : ''}
+      <div class="book-head">${cover(b, 'lg')}<div><h2>${esc(b.title)}</h2><p>${esc(authors(b))}</p>${seriesText(b) ? `<p class="sub">${esc(seriesText(b))}</p>` : ''}<p>${formatPill(b)}</p>
         <label class="status-select"><span class="sr">Statut</span><select id="book-status" data-change="book-status" data-id="${b.id}">${options(E.STATUS.map((s) => [s, label[s]]), b.status)}</select></label></div></div>
-      ${progressBar(p.percent)}<p class="sub">${p.total ? `Page ${p.page ?? '?'} sur ${p.total} · ${pct(p.percent)}` : 'Nombre de pages inconnu'}${E.cyclesOf(App.st, b.id).length > 1 ? ` · ${E.cyclesOf(App.st, b.id).length} lectures` : ''}</p>
+      ${progressBar(p.percent)}<p class="sub">${esc(p.unit === 'pages' && !p.total && !(p.page > 0) ? 'Nombre de pages inconnu' : positionText(p))}${E.cyclesOf(App.st, b.id).length > 1 ? ` · ${E.cyclesOf(App.st, b.id).length} lectures` : ''}</p>
       <div class="actions">
         ${a ? (a.bookId === b.id ? '<a class="btn primary" href="#lecture">Voir la session en cours</a>' : '<a class="btn ghost" href="#lecture">Une autre session est en cours</a>')
       : `<button class="btn primary" data-act="read-book" data-id="${b.id}">${icon('play')}${b.status === 'finished' ? 'Relire' : 'Lancer une session'}</button>`}
-        ${E.currentCycle(App.st, b) && b.status !== 'finished' ? `<button class="btn ghost" data-act="set-page" data-id="${b.id}">Corriger la page actuelle</button>` : ''}
+        ${E.currentCycle(App.st, b) && b.status !== 'finished' ? `<button class="btn ghost" data-act="set-page" data-id="${b.id}">${E.usesPercent(b) ? 'Corriger ma position' : 'Corriger la page actuelle'}</button>` : ''}
       </div>
       ${segmented('book-tab', [['apercu', 'Aperçu'], ['stats', 'Statistiques'], ['historique', 'Historique']], tab, 'Rubrique')}
       ${tab === 'stats' ? bookStatsView(b) : tab === 'historique' ? bookHistory(b) : bookOverview(b)}` };
@@ -245,11 +334,18 @@
     const b = App.st.books[App.ui.readBook] || list[0];
     App.ui.readBook = b.id;
     const p = E.progressOf(App.st, b);
-    const startPage = b.status === 'finished' ? 0 : E.currentCycle(App.st, b) ? E.currentPage(App.st, b, E.currentCycle(App.st, b)) || 0 : 0;
+    const percent = p.unit === 'percent', digital = p.format === 'digital', cycle = E.currentCycle(App.st, b);
+    /* Dernière position connue ; vide si elle ne peut pas être déterminée */
+    const known = b.status === 'finished' || !cycle ? { page: 0, pct: 0 } : E.position(App.st, b, cycle);
+    const startPage = known.page == null ? '' : Math.round(known.page);
+    const typed = App.ui.readPage && App.ui.readPage.id === b.id ? App.ui.readPage.value : undefined;
+    const shown = b.status === 'finished' ? 'Terminé : une nouvelle session ouvrira une relecture.' : positionText(b.status === 'to_read' && !percent ? { ...p, page: 0, percent: 0, eq: p.eq && { ...p.eq, page: 0 } } : p);
     return { title: 'Lecture', html: `<section class="starter">
       <label class="field"><span>Livre</span><select id="read-book" data-change="read-pick">${E.STATUS.slice().sort((x, y) => order[x] - order[y]).map((s) => { const g = list.filter((x) => x.status === s); return g.length ? `<optgroup label="${label[s]}">${options(g.map((x) => [x.id, x.title]), b.id)}</optgroup>` : ''; }).join('')}</select></label>
-      <div class="timer-book">${cover(b, 'lg')}<div><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${b.status === 'finished' ? 'Terminé : une nouvelle session ouvrira une relecture.' : p.total ? `Page ${p.page ?? 0} sur ${p.total}` : 'Nombre de pages inconnu'}</span></div></div>
-      <label class="field"><span>Page de départ</span><input type="number" inputmode="numeric" min="0" ${b.pages ? `max="${b.pages}"` : ''} id="read-page-${b.id}" data-input="read-page" data-id="${b.id}" value="${esc(App.ui.readPage && App.ui.readPage.id === b.id ? App.ui.readPage.value : startPage)}"></label>
+      <div class="timer-book">${cover(b, 'lg')}<div><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${esc(shown)}</span><span class="sub">${formatPill(b)}</span></div></div>
+      <label class="field"><span>${percent ? 'Position de départ (%)' : digital ? 'Page numérique de départ' : 'Page de départ'}</span>${percent
+        ? percentInput('readPage', known.pct, { id: 'read-page-' + b.id, raw: typed, ref: b.pages, attrs: `data-input="read-page" data-id="${b.id}"` })
+        : `<input type="number" inputmode="numeric" min="0" ${p.total ? `max="${p.total}"` : ''} id="read-page-${b.id}" data-input="read-page" data-id="${b.id}" value="${esc(typed === undefined ? startPage : typed)}">`}</label>
       <button class="btn primary big wide" data-act="start" data-id="${b.id}">${icon('play')}Démarrer le chronomètre</button></section>` + links };
   };
   App.inputs['read-page'] = (el) => { App.ui.readPage = { id: el.dataset.id, value: el.value }; };
@@ -266,8 +362,9 @@
   function dayCell(d, days, lv, metric, mini) {
     const x = days.get(d), v = x ? (metric === 'pages' ? x.pages : x.ms / E.MIN) : 0;
     const l = lv.of(v), act = x && !l;
-    const text = x ? (metric === 'pages' ? (x.pagesKnown ? plural(x.pages, 'page') : 'pages inconnues') : dur(x.ms)) : 'aucune lecture';
-    return `<button type="button" class="day l${l}${act ? ' act' : ''}${d === App.ui.cal.day ? ' sel' : ''}${d === today() ? ' now' : ''}" data-act="cal-day" data-v="${d}" aria-label="${esc(dateLong(d) + ' : ' + text)}" aria-pressed="${d === App.ui.cal.day}">${mini ? '' : `<span>${Number(d.slice(8))}</span>${x && l ? `<small>${metric === 'pages' ? x.pages + ' p.' : x.ms >= E.HOUR ? num(x.ms / E.HOUR, 1) + ' h' : Math.round(x.ms / E.MIN) + ' min'}</small>` : ''}`}</button>`;
+    const paperText = x && (x.pagesKnown ? pagesText(x.pages, x.est) : x.digiKnown ? '' : 'pages inconnues');
+    const text = x ? (metric === 'pages' ? [paperText, x.digiKnown ? digiText(x.digi) : ''].filter(Boolean).join(', ') : dur(x.ms)) : 'aucune lecture';
+    return `<button type="button" class="day l${l}${act ? ' act' : ''}${d === App.ui.cal.day ? ' sel' : ''}${d === today() ? ' now' : ''}" data-act="cal-day" data-v="${d}" aria-label="${esc(dateLong(d) + ' : ' + text)}" aria-pressed="${d === App.ui.cal.day}">${mini ? '' : `<span>${Number(d.slice(8))}</span>${x && l ? `<small>${metric === 'pages' ? (x.est > 0 ? '≈' : '') + Math.round(x.pages) + ' p.' : x.ms >= E.HOUR ? num(x.ms / E.HOUR, 1) + ' h' : Math.round(x.ms / E.MIN) + ' min'}</small>` : ''}`}</button>`;
   }
   function monthGrid(first, days, lv, metric, mini) {
     const last = E.monthEnd(first), blanks = E.weekday(first);
@@ -280,11 +377,12 @@
     let html = `<section class="day-detail"><h2>${esc(dateLong(d))}</h2>`;
     if (!x) html += '<p class="muted">Aucune lecture ce jour-là.</p>';
     else {
-      html += `<div class="stats">${stat('Pages lues', x.pagesKnown ? String(x.pages) : x.crossPages ? 'Inconnu' : 'Inconnu', x.crossPages ? `+ ${x.crossPages} p. de sessions à cheval sur minuit, non réparties` : '')}${stat('Temps de lecture', x.ms || x.sessions.some((s) => s.durationMs != null) ? dur(x.ms) : 'Inconnu')}
-        ${stat('Sessions', String(x.count))}${stat('Vitesse moyenne', speedText(E.speed(x.speedPages, x.speedMs)))}</div>
+      const digi = x.digiKnown || x.crossDigi > 0;
+      html += `<div class="stats">${stat(hasDigital() ? 'Pages papier' : 'Pages lues', x.pagesKnown ? (x.est > 0 ? '≈ ' : '') + num(x.pages) : 'Inconnu', [x.pagesKnown ? estHint(x.pages, x.est) : '', x.noRef ? 'lectures numériques sans équivalent papier non comptées' : '', x.crossPages ? `+ ${num(x.crossPages)} p. de sessions à cheval sur minuit, non réparties` : ''].filter(Boolean).join(' · '))}${digi ? stat('Pages numériques', x.digiKnown ? num(x.digi) : 'Inconnu', x.crossDigi ? `+ ${num(x.crossDigi)} à cheval sur minuit, non réparties` : '') : ''}${stat('Temps de lecture', x.ms || x.sessions.some((s) => s.durationMs != null) ? dur(x.ms) : 'Inconnu')}
+        ${stat('Sessions', String(x.count))}${stat('Vitesse moyenne', x.digiMs && !x.speedMs ? num(E.speed(x.digiPages, x.digiMs), 1) + ' p. num./h' : (x.est > 0 && x.speedMs ? '≈ ' : '') + speedText(E.speed(x.speedPages, x.speedMs)), x.digiMs && x.speedMs ? `numérique : ${num(E.speed(x.digiPages, x.digiMs), 1)} p. num./h` : '')}</div>
         <p><strong>Livres lus :</strong> ${[...x.books].map((id) => `<a href="#livre-${id}">${esc(App.st.books[id].title)}</a>`).join(', ')}</p>
         <ul class="list">${x.sessions.map((s) => sessionRow(s, { title: true, day: d })).join('')}
-        ${x.hist.map((h) => `<li><button type="button" class="row session" data-act="edit-cycle" data-id="${h.cycle.id}"><span class="grow"><strong>${esc(App.st.books[h.cycle.bookId].title)}</strong><span class="sub">Ancienne lecture sur un seul jour : ${h.pages == null ? 'pages inconnues' : plural(h.pages, 'page')}</span></span><span class="side">${esc(dur(h.ms, 'Durée inconnue'))}${icon('edit')}</span></button></li>`).join('')}</ul>`;
+        ${x.hist.map((h) => `<li><button type="button" class="row session" data-act="edit-cycle" data-id="${h.cycle.id}"><span class="grow"><strong>${esc(App.st.books[h.cycle.bookId].title)}</strong><span class="sub">Ancienne lecture sur un seul jour : ${[h.digi != null ? digiText(h.digi) : '', h.pages != null ? pagesText(h.pages, h.est) : ''].filter(Boolean).join(' · ') || (h.pct != null ? pctText(h.pct) : 'progression inconnue')}</span></span><span class="side">${esc(dur(h.ms, 'Durée inconnue'))}${icon('edit')}</span></button></li>`).join('')}</ul>`;
     }
     html += d <= today() ? `<button class="btn primary" data-act="add-session" data-date="${d}">${icon('plus')}Ajouter une session ce jour</button>` : '<p class="muted">Jour à venir.</p>';
     return html + '</section>';
@@ -304,7 +402,7 @@
     return { title: 'Calendrier', html: `
       <div class="toolbar">${segmented('cal-mode', [['month', 'Mois'], ['year', 'Année']], c.mode, 'Vue')}${segmented('cal-metric', [['time', 'Temps'], ['pages', 'Pages']], metric, 'La couleur représente')}</div>
       <div class="pager"><button class="icon" data-act="cal-move" data-v="-1" aria-label="Précédent">${icon('back')}</button><h2>${month ? esc(monthName(c.month)) : year}</h2><button class="icon" data-act="cal-move" data-v="1" aria-label="Suivant">${icon('next')}</button></div>
-      ${grid}${legend}${month ? '' : `<p class="muted">${plural(activeInYear, 'jour')} avec une activité en ${year}.</p>`}
+      ${grid}${legend}${metric === 'pages' && [...days.values()].some((x) => x.est > 0 && x.d.startsWith(year)) ? '<p class="sub">≈ : pages comprenant des équivalents papier estimés d’ebooks.</p>' : ''}${metric === 'pages' && hasDigital() ? '<p class="sub">Les couleurs comptent les pages papier ; les pages numériques figurent dans le détail du jour.</p>' : ''}${month ? '' : `<p class="muted">${plural(activeInYear, 'jour')} avec une activité en ${year}.</p>`}
       <button class="btn link" data-act="cal-today">Revenir à aujourd’hui</button>
       ${dayDetail(c.day, days)}` };
   };
@@ -325,15 +423,21 @@
 
   /* ---------- Statistiques ---------- */
   App.views.statistiques = () => {
-    const u = App.ui.stats, t = today(), pre = App.precomputed();
+    const u = App.ui.stats, t = today(), pre = App.precomputed(u.format);
     if (!u.from) { u.from = E.monthStart(t); u.to = t; }
     const range = E.periodRange(u.period, t, u);
     const s = E.periodStats(pre, range, t);
-    const head = segmented('stats-period', [['today', 'Aujourd’hui'], ['week', 'Semaine'], ['month', 'Mois'], ['year', 'Année'], ['all', 'Tout'], ['custom', 'Personnalisée']], u.period, 'Période')
+    const head = segmented('stats-format', [['all', 'Tous formats'], ['paper', 'Papier'], ['digital', 'Numérique']], u.format || 'all', 'Format')
+      + segmented('stats-period', [['today', 'Aujourd’hui'], ['week', 'Semaine'], ['month', 'Mois'], ['year', 'Année'], ['all', 'Tout'], ['custom', 'Personnalisée']], u.period, 'Période')
       + (u.period === 'custom' ? `<div class="pair"><label class="field"><span>Du</span><input type="date" id="st-from" data-change="stats-date" data-key="from" value="${u.from}"></label><label class="field"><span>Au</span><input type="date" id="st-to" data-change="stats-date" data-key="to" value="${u.to}"></label></div>` : '')
       + `<p class="period">${range.from ? (range.from === range.to ? date(range.from) : `Du ${date(range.from)} au ${date(range.to)}`) : 'Depuis le début'}</p>`;
     if (!books().length) return { title: 'Statistiques', html: head + '<p class="muted">Les statistiques apparaîtront dès vos premières lectures.</p>' };
     const notes = [];
+    const est = s.pagesEst > 0, approx = est ? '≈ ' : '', withEst = est ? 'estimations comprises' : '';
+    const dual = hasDigital(), paperWord = dual ? 'Pages papier' : 'Pages';
+    const both = s.byFormat.digital.count + s.byFormat.digital.finished + s.byFormat.digital.ms > 0;
+    if (s.noRef) notes.push(`${plural(s.noRef, 'lecture numérique', 'lectures numériques')} sans équivalent papier (nombre de pages papier ou numériques manquant) : comptées dans le temps, les sessions et, le cas échéant, les pages numériques, pas dans les pages papier.`);
+    if (s.excludedDigi) notes.push(`${digiText(s.excludedDigi)} d’une session à cheval sur le début ou la fin de la période ne sont pas comptées (répartition inconnue).`);
     if (s.excludedCross) notes.push(`${plural(s.excludedCross, 'page')} d’une session à cheval sur le début ou la fin de la période ne sont pas comptées (répartition inconnue). Le temps, lui, est réparti.`);
     if (s.excludedHist) notes.push(`${plural(s.excludedHist, 'ancienne lecture', 'anciennes lectures')} aux dates incomplètes ou débordant la période : leurs totaux ne sont comptés que dans « Tout ».`);
     if (s.undatedHist) notes.push(`${plural(s.undatedHist, 'ancienne lecture', 'anciennes lectures')} sans dates complètes : incluses dans les totaux, exclues des moyennes par jour, du calendrier et des records.`);
@@ -344,33 +448,38 @@
     const wd = ['lun', 'mar', 'mer', 'jeu', 'ven', 'sam', 'dim'], wdl = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
     const topDay = s.weekdays.reduce((m, x, i) => (x.ms > (m < 0 ? 0 : s.weekdays[m].ms) ? i : m), -1);
     const topHour = s.hours.reduce((m, x, i) => (x > (m < 0 ? 0 : s.hours[m]) ? i : m), -1);
-    const rank = (title, list) => `<div class="rank"><h3>${title}</h3>${list.length ? `<ol>${list.slice(0, 5).map((g) => `<li><span class="n">${esc(g.name)}</span><span class="v">${g.ms ? esc(dur(g.ms)) : 'temps inconnu'} · ${plural(g.pages, 'page')}${g.finished ? ` · ${plural(g.finished, 'livre terminé', 'livres terminés')}` : ''}</span></li>`).join('')}</ol>` : `<p class="muted">${INSUF}</p>`}</div>`;
+    const formatRow = (key) => { const f = s.byFormat[key]; return `<div><dt>${E.FORMATS[key]}</dt><dd><strong>${esc(plural(f.finished, 'livre terminé', 'livres terminés'))}</strong> · ${esc(dur(f.ms))} · ${esc(plural(f.count, 'session'))}${f.pages > 0 ? ` · ${f.est > 0 ? '≈ ' : ''}${esc(plural(f.pages, dual ? 'page papier' : 'page', dual ? 'pages papier' : 'pages'))}` : ''}${f.digi > 0 ? ` · ${esc(digiText(f.digi))}` : ''}</dd></div>`; };
+    const rank = (title, list) => `<div class="rank"><h3>${title}</h3>${list.length ? `<ol>${list.slice(0, 5).map((g) => `<li><span class="n">${esc(g.name)}</span><span class="v">${g.ms ? esc(dur(g.ms)) : 'temps inconnu'} ${g.pages > 0 ? ` · ${est ? '≈ ' : ''}${plural(g.pages, dual ? 'page papier' : 'page', dual ? 'pages papier' : 'pages')}` : ''}${g.digi > 0 ? ` · ${digiText(g.digi)}` : ''}${g.finished ? ` · ${plural(g.finished, 'livre terminé', 'livres terminés')}` : ''}</span></li>`).join('')}</ol>` : `<p class="muted">${INSUF}</p>`}</div>`;
     const cmp = E.comparison(pre, u.cmpUnit, t);
     const cmpLabel = (r) => (u.cmpUnit === 'year' ? r.from.slice(0, 4) : u.cmpUnit === 'month' ? monthName(r.from, { month: 'short' }) : r.from.slice(8) + '/' + r.from.slice(5, 7));
     const cmpTip = (r) => (u.cmpUnit === 'year' ? r.from.slice(0, 4) : u.cmpUnit === 'month' ? monthName(r.from) : `Semaine du ${date(r.from)}`);
-    const metric = { pages: ['Pages', (r) => r.pages, (v) => plural(v, 'page')], time: ['Temps', (r) => r.ms / E.HOUR, (v) => dur(v * E.HOUR)], books: ['Livres', (r) => r.finished, (v) => plural(v, 'livre')] }[u.cmpMetric];
+    const cmpEst = cmp.some((r) => r.pagesEst > 0);
+    const metric = { pages: [paperWord, (r) => r.pages, (v) => plural(v, 'page')], time: ['Temps', (r) => r.ms / E.HOUR, (v) => dur(v * E.HOUR)], books: ['Livres', (r) => r.finished, (v) => plural(v, 'livre')] }[u.cmpMetric];
     const last = cmp[cmp.length - 1], prev = cmp[cmp.length - 2];
     const delta = prev ? metric[1](last) - metric[1](prev) : 0;
     const series = E.speedSeries(pre, range, t);
-    const session = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span><span class="v">${r ? esc(f(r.value)) : INSUF}</span>${r ? `<span class="h">${esc(date(r.d))} · ${esc(App.st.books[r.bookId].title)}</span>` : ''}</div>`;
+    const session = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span><span class="v">${r ? (r.est ? '≈ ' : '') + esc(f(r.value)) : INSUF}</span>${r ? `<span class="h">${esc(date(r.d))} · ${esc(App.st.books[r.bookId].title)}</span>` : ''}</div>`;
     const parts = s.dayParts.filter((x) => x.share !== null);
     return { title: 'Statistiques', html: head + `
       <a class="row review-link" href="#bilan"><span class="grow"><strong>Mon bilan de l’année</strong><span class="sub">Livres terminés, temps forts et mois par mois</span></span>${icon('next')}</a>
-      <div class="stats hero">${stat('Livres terminés', String(s.finished))}${stat('Pages lues', s.pages == null ? 'Inconnu' : num(s.pages))}${stat('Temps de lecture', s.ms == null ? 'Inconnu' : dur(s.ms))}${stat('Sessions', num(s.count))}</div>
+      <div class="stats hero">${stat('Livres terminés', String(s.finished))}${stat(dual ? 'Pages papier' : 'Pages lues', s.pages == null ? 'Inconnu' : approx + num(s.pages), withEst)}${stat('Temps de lecture', s.ms == null ? 'Inconnu' : dur(s.ms))}${stat('Sessions', num(s.count))}</div>
+      ${est ? `<h3>Détail des pages papier</h3><div class="stats three">${stat('Comptées', num(s.pagesReal))}${stat('Estimées (ebooks)', '≈ ' + num(s.pagesEst))}${stat('Total', '≈ ' + num(s.pages), 'avec estimations')}</div>` : ''}
+      ${s.digi !== null ? `<h3>Pages numériques</h3><div class="stats three">${stat('Lues', num(s.digi), 'jamais ajoutées au papier')}${stat('Par heure', num(s.dph, 1))}${stat('Par jour', num(s.digiPerDay, 1))}</div>` : ''}
+      ${(u.format || 'all') === 'all' && both ? `<h3>Par format</h3><dl class="parts">${formatRow('paper')}${formatRow('digital')}</dl>` : ''}
       <h2>Moyennes</h2><div class="stats">
-        ${stat('Vitesse', speedText(s.pph), 'pondérée par le temps')}${stat('Temps par jour', durS(s.msPerDay), s.calendarDays ? `sur ${plural(s.calendarDays, 'jour')}` : '')}
-        ${stat('Pages par jour', num(s.pagesPerDay, 1))}${stat('Pages par session', num(s.pagesPerSession, 1))}
+        ${stat('Vitesse', (est && s.pph != null ? '≈ ' : '') + speedText(s.pph), est ? 'pondérée par le temps, estimations comprises' : 'pondérée par le temps')}${stat('Temps par jour', durS(s.msPerDay), s.calendarDays ? `sur ${plural(s.calendarDays, 'jour')}` : '')}
+        ${stat(paperWord + ' par jour', num(s.pagesPerDay, 1), withEst)}${stat(paperWord + ' par session', num(s.pagesPerSession, 1), withEst)}
         ${stat('Durée d’une session', durS(s.avgMs))}${stat('Pour finir un livre', s.daysToFinish == null ? INSUF : plural(Math.round(s.daysToFinish * 10) / 10, 'jour'), s.msToFinish ? `${dur(s.msToFinish)} de lecture enregistrée` : '')}
         ${stat('Livres terminés par mois', num(s.booksPerMonth, 2), s.booksPerMonth == null ? 'à partir de 28 jours' : '')}</div>
       <h2>Régularité</h2><div class="stats">
         ${stat('Jours avec lecture', String(s.activeDays))}${stat('Jours sans lecture', s.calendarDays ? String(s.idleDays) : INSUF)}
         ${stat('Série en cours', plural(s.streak, 'jour'), 'à ce jour')}${stat('Record de série', plural(s.streakRecord, 'jour'), u.period === 'all' ? '' : `sur la période : ${s.periodStreak}`)}
-        ${stat('Record de pages en un jour', record(s.recPages, (v) => plural(v, 'page')), s.recPages ? date(s.recPages.d) : '')}${stat('Record de temps en un jour', record(s.recMs, (v) => dur(v)), s.recMs ? date(s.recMs.d) : '')}</div>
+        ${stat('Record de pages en un jour', (s.recPages && s.recPages.est ? '≈ ' : '') + record(s.recPages, (v) => plural(v, 'page')), s.recPages ? date(s.recPages.d) : '')}${stat('Record de temps en un jour', record(s.recMs, (v) => dur(v)), s.recMs ? date(s.recMs.d) : '')}</div>
       <h2>Records et repères</h2><div class="stats">
         ${session('Plus longue session', s.longestSession, (v) => dur(v))}${session('Plus de pages en une session', s.bigSession, (v) => plural(v, 'page'))}
         ${stat('Part des jours avec lecture', s.regularity === null ? INSUF : num(s.regularity * 100) + ' %', s.calendarDays ? `${s.activeDays} sur ${s.calendarDays}` : '')}${stat('Longueur moyenne terminée', s.avgBookPages === null ? INSUF : plural(Math.round(s.avgBookPages), 'page'))}
         ${stat('Note moyenne', s.avgRating === null ? INSUF : num(s.avgRating, 1) + ' / 5', s.ratedBooks ? `sur ${plural(s.ratedBooks, 'livre noté', 'livres notés')}` : '')}${stat('Relectures terminées', String(s.rereads))}</div>
-      <h2>Livres de la période</h2><div class="stats">
+      <h2>Livres de la période</h2>${est ? '<p class="sub">Les vitesses et longueurs en pages des ebooks reposent sur leur nombre de pages papier (estimations).</p>' : ''}<div class="stats">
         ${bookCard('Lu le plus vite', s.fastest, (v) => num(v, 1) + ' p./h')}${bookCard('Lu le plus lentement', s.slowest, (v) => num(v, 1) + ' p./h')}
         ${bookCard('Le plus long terminé', s.longest, (v) => plural(v, 'page'))}${bookCard('Le plus court terminé', s.shortest, (v) => plural(v, 'page'))}</div>
       <h2>Habitudes</h2>
@@ -381,15 +490,18 @@
       ${parts.length ? `<h3>Moments de la journée</h3><dl class="parts">${parts.map((x) => `<div><dt>${esc(x.label)}</dt><dd><strong>${num(x.share * 100)} %</strong> · ${esc(dur(x.ms))}</dd></div>`).join('')}</dl>` : ''}
       <h2>Auteurs et genres</h2>${rank('Auteurs les plus lus', s.authors)}${rank('Genres les plus lus', s.genres)}
       ${C.donut('Répartition du temps par genre principal', s.genres.map((g) => ({ label: g.name, value: g.ms / E.MIN })), (v) => dur(v * E.MIN), 'Genre')}
-      <h2>Évolution de la vitesse</h2>
-      ${C.line(`Pages par heure, par ${series.unit === 'day' ? 'jour' : series.unit === 'week' ? 'semaine' : 'mois'}`, series.points.map((p) => ({ label: series.unit === 'month' ? monthName(p.k, { month: 'short' }) : p.k.slice(8) + '/' + p.k.slice(5, 7), tip: series.unit === 'month' ? monthName(p.k) : (series.unit === 'week' ? 'Semaine du ' : '') + date(p.k), value: p.value })), (v) => num(v, 1) + ' p./h', (v) => num(v))}
+      <h2>Évolution de la vitesse</h2>${est ? '<p class="sub">Pages papier par heure, équivalents estimés d’ebooks compris.</p>' : ''}
+      ${C.line(`${paperWord} par heure, par ${series.unit === 'day' ? 'jour' : series.unit === 'week' ? 'semaine' : 'mois'}`, series.points.map((p) => ({ label: series.unit === 'month' ? monthName(p.k, { month: 'short' }) : p.k.slice(8) + '/' + p.k.slice(5, 7), tip: series.unit === 'month' ? monthName(p.k) : (series.unit === 'week' ? 'Semaine du ' : '') + date(p.k), value: p.value })), (v) => num(v, 1) + ' p./h', (v) => num(v))}
       <h2>Comparaisons</h2><div class="toolbar">${segmented('cmp-unit', [['week', 'Semaines'], ['month', 'Mois'], ['year', 'Années']], u.cmpUnit, 'Unité')}${segmented('cmp-metric', [['pages', 'Pages'], ['time', 'Temps'], ['books', 'Livres']], u.cmpMetric, 'Mesure')}</div>
       <p class="sub">${{ week: 'Cette semaine', month: 'Ce mois-ci', year: 'Cette année' }[u.cmpUnit]} : <strong>${esc(metric[2](metric[1](last)))}</strong>${prev ? ` · ${delta >= 0 ? '+' : '−'}${esc(metric[2](Math.abs(delta)))} par rapport à la période précédente (${esc(metric[2](metric[1](prev)))})` : ''}</p>
+      ${u.cmpMetric === 'pages' && cmpEst ? '<p class="sub">Pages comprenant des équivalents estimés d’ebooks.</p>' : ''}
       ${C.bars(`${metric[0]} par ${{ week: 'semaine', month: 'mois', year: 'année' }[u.cmpUnit]}`, cmp.map((r) => ({ label: cmpLabel(r), tip: cmpTip(r), value: metric[1](r) })), metric[2], (v) => num(v, v < 4 ? 1 : 0))}
-      <h2>Objectifs</h2>${goalsBlock()}
+      ${u.cmpMetric === 'pages' && cmp.some((r) => r.digi > 0) ? C.bars(`Pages numériques par ${{ week: 'semaine', month: 'mois', year: 'année' }[u.cmpUnit]}`, cmp.map((r) => ({ label: cmpLabel(r), tip: cmpTip(r), value: r.digi })), digiText, (v) => num(v)) : ''}
+      <h2>Objectifs</h2>${u.format && u.format !== 'all' ? '<p class="sub">Les objectifs comptent tous les formats.</p>' : ''}${goalsBlock()}
       ${notes.length ? `<div class="note"><strong>À savoir sur ces chiffres</strong><ul>${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
       <div class="actions"><button class="btn ghost" data-act="export-csv">Exporter en CSV</button></div>` };
   };
+  App.actions['stats-format'] = (el) => { App.ui.stats.format = el.dataset.v; App.render(); };
   App.actions['stats-period'] = (el) => { App.ui.stats.period = el.dataset.v; App.render(); };
   App.changes['stats-date'] = (el) => { if (E.isDate(el.value)) { App.ui.stats[el.dataset.key] = el.value; App.render(); } };
   App.actions['cmp-unit'] = (el) => { App.ui.stats.cmpUnit = el.dataset.v; App.render(); };

@@ -284,3 +284,8 @@ dialog.small { max-width: 460px; }
 .stats.words .v { font-size: 1.08rem; hyphens: auto; }
 .guide { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
 .code { display: block; font-family: ui-monospace, monospace; font-size: .85rem; background: var(--sunk); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; user-select: all; }
+
+/* Formats */
+.pill.format { background: transparent; border: 1px solid var(--line); color: var(--muted); font-weight: 600; }
+.seg + .seg { margin-top: 8px; }
+.shelf-grid .pill { align-self: center; justify-self: center; }

@@ -2,11 +2,17 @@
 (function (root) {
   'use strict';
   const { E, App, Books } = root.BT;
-  const { esc, num, dur, date, today, plural, icon, cover, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime } = root.BT.U;
+  const { esc, num, dur, date, today, plural, icon, cover, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText } = root.BT.U;
   const ART = App.ENV === 'artifact';
   const books = () => Object.values(App.st.books).sort((a, b) => a.title.localeCompare(b.title, 'fr'));
   const errorBox = '<div class="form-error" role="alert" hidden></div>';
   const submit = (label) => `${errorBox}<div class="actions sticky"><button type="submit" class="btn primary big wide">${esc(label)}</button></div>`;
+  /* Champs de départ et d'arrivée, selon l'unité de suivi */
+  function rangeFields(unit, book, start, end, labels, format = E.formatOf(book), own) {
+    if (unit === 'percent') return `${field(labels[2], percentInput('pctStart', start, { ref: book.pages }))}${field(labels[3], percentInput('pctEnd', end, { ref: book.pages }))}`;
+    const total = E.totalFor(book, format, own), name = (l) => (format === 'digital' ? l.replace('Page', 'Page numérique') : l);
+    return `${field(name(labels[0]), numInput('pageStart', start))}${field(name(labels[1]), numInput('pageEnd', end, total ? 'sur ' + total : ''))}`;
+  }
   const bookSelect = (selected) => field('Livre', `<select name="bookId" id="f-bookId">${options(books().map((b) => [b.id, b.title]), selected)}</select>`);
 
   async function confirmWarnings(warnings) {
@@ -15,7 +21,8 @@
   async function proposeFinish(bookId, endDate) {
     const b = App.st.books[bookId];
     if (!b || b.status === 'finished') return;
-    if (await App.confirm(`Vous avez atteint la dernière page de « ${b.title} ». Marquer ce livre comme terminé ?`, { title: 'Dernière page', ok: 'Marquer terminé', no: 'Pas maintenant' })) {
+    const percent = E.usesPercent(b);
+    if (await App.confirm(`Vous avez atteint ${percent ? '100 %' : 'la dernière page'} de « ${b.title} ». Marquer ce livre comme terminé ?`, { title: percent ? 'Fin du livre' : 'Dernière page', ok: 'Marquer terminé', no: 'Pas maintenant' })) {
       await App.run(E.setStatus(App.st, bookId, 'finished', { endDate }), 'Livre terminé.');
     }
   }
@@ -48,20 +55,21 @@
     try { if (!a.endRequestedMs) { await App.commit(E.requestEnd(App.st, true)); a = E.activeOf(App.st); } } finally { finishOpening = false; }
     if (!a) return;
     const b = App.st.books[a.bookId], requested = a.endRequestedMs, shown = localDateTime(requested);
+    const unit = E.unitOf(a), percent = unit === 'percent', endName = percent ? 'pctEnd' : 'pageEnd';
     let saved = false;
     App.sheet('Terminer la session', `<form novalidate>
       <p class="finish-time"><span data-finish-duration>${esc(dur(E.elapsed(a)))}</span><small>de lecture réelle, pauses exclues</small></p><p class="sub">${esc(b.title)}</p>
-      <div class="pair">${field('Page de départ', numInput('pageStart', a.pageStart))}${field('Page atteinte', numInput('pageEnd', null, b.pages ? 'sur ' + b.pages : ''))}</div>
-      <small class="muted">Laissez la page atteinte vide si vous ne la connaissez pas.</small>
+      <div class="pair">${rangeFields(unit, b, percent ? a.pctStart : a.pageStart, null, ['Page de départ', 'Page atteinte', 'Départ (%)', 'Atteint (%)'], a.format || E.formatOf(b))}</div>
+      <small class="muted">Laissez ${percent ? 'le pourcentage atteint' : 'la page atteinte'} vide si vous ne ${percent ? 'le' : 'la'} connaissez pas.</small>
       <details><summary>Vous aviez oublié d’arrêter le chronomètre ?</summary>${field('Heure réelle de fin', `<input type="datetime-local" name="end" id="f-end" value="${shown}" min="${localDateTime(a.segments[0][0])}" max="${shown}">`, 'Le temps après cette heure sera retiré.')}</details>
       ${field('Note (facultatif)', '<textarea name="note" rows="2"></textarea>')}${submit('Enregistrer la session')}
       <button type="button" class="btn link" data-back>Revenir à la session</button></form>`, {
       onSubmit: async (d, sheet) => {
-        const input = { pageStart: d.pageStart, pageEnd: d.pageEnd, note: d.note };
+        const input = percent ? { pctStart: d.pctStart, pctEnd: d.pctEnd, note: d.note } : { pageStart: d.pageStart, pageEnd: d.pageEnd, note: d.note };
         if (d.end && d.end !== shown) input.endMs = new Date(d.end).getTime();
-        if (d.pageEnd === '' && !(await App.confirm('Enregistrer la session sans la page atteinte ? Les pages lues et la vitesse resteront inconnues.', { ok: 'Enregistrer ainsi', no: 'Saisir la page' }))) return;
         const r = E.finishTimer(App.st, input);
         if (r.errors.length) return sheet.error(r.errors);
+        if (String(d[endName]).trim() === '' && !(await App.confirm(percent ? 'Enregistrer la session sans le pourcentage atteint ? La progression et la vitesse de cette session resteront inconnues.' : 'Enregistrer la session sans la page atteinte ? Les pages lues et la vitesse resteront inconnues.', { ok: 'Enregistrer ainsi', no: percent ? 'Saisir le pourcentage' : 'Saisir la page' }))) return;
         saved = true;
         const ok = await App.commit(r.ops);
         sheet.close();
@@ -83,13 +91,27 @@
     if (!books().length) { App.toast('Ajoutez d’abord un livre.', true); return App.actions['add-menu'](); }
     const prev = id ? App.st.sessions[id] : null;
     const first = prev ? prev.bookId : bookId || (E.activeOf(App.st) || {}).bookId || (books().find((b) => b.status === 'reading') || books()[0]).id;
-    const startPage = (bid) => { const c = E.currentCycle(App.st, App.st.books[bid]); return c && c.status !== 'finished' ? E.currentPage(App.st, App.st.books[bid], c) : null; };
+    const MODES = [['paper:pages', 'Papier · en pages'], ['digital:percent', 'Numérique · en pourcentage'], ['digital:pages', 'Numérique · en pages numériques']];
+    const modeOfBook = (b) => `${E.formatOf(b)}:${E.trackingOf(b)}`;
+    /* Position actuelle du livre, exprimée dans le support et l'unité demandés */
+    const startAt = (bid, m) => {
+      const b = App.st.books[bid], c = E.currentCycle(App.st, b);
+      if (!c || c.status === 'finished') return null;
+      const [format, tracking] = m.split(':');
+      const pos = E.position(App.st, { ...b, format, tracking }, c, b);
+      return tracking === 'percent' ? pos.pct : pos.page === null ? null : Math.round(pos.page);
+    };
     const cycleField = (bid, selected) => {
       const cs = E.cyclesOf(App.st, bid);
       if (cs.length < 2) return `<input type="hidden" name="cycleId" value="${cs[0] ? cs[0].id : ''}">`;
       return field('Lecture concernée', `<select name="cycleId" id="f-cycleId">${options(cs.map((c, i) => [c.id, App.cycleName(c, i)]), selected || App.st.books[bid].currentCycleId)}</select>`);
     };
-    const v = prev || { date: day || today(), startTime: '', endTime: '', durationMs: null, pageStart: startPage(first), pageEnd: null, note: '' };
+    const mode = prev ? `${E.sessionFormat(App.st, prev)}:${E.unitOf(prev)}` : modeOfBook(App.st.books[first]);
+    const unitIn = (m) => m.split(':')[1];
+    const v = prev || { date: day || today(), startTime: '', endTime: '', durationMs: null, note: '' };
+    const same = (m) => !!prev && `${E.sessionFormat(App.st, prev)}:${E.unitOf(prev)}` === m;
+    const fields = (bid, m, start, end) => rangeFields(unitIn(m), App.st.books[bid], start, end, ['Page de départ', 'Page de fin', 'Départ (%)', 'Fin (%)'], m.split(':')[0], same(m) && prev.bookId === bid ? prev : undefined);
+    const original = (m) => (same(m) ? (unitIn(m) === 'percent' ? [prev.pctStart, prev.pctEnd] : [prev.pageStart, prev.pageEnd]) : null);
     /* La durée n'est préremplie que si elle apporte une information distincte des horaires. */
     const initialDuration = prev ? prev.durationMs : null;
     const sheet = App.sheet(prev ? 'Modifier la session' : 'Ajouter une session passée', `<form novalidate>
@@ -97,14 +119,16 @@
       ${field('Date', dateInput('date', v.date))}
       <div class="pair">${field('Heure de début', timeInput('startTime', v.startTime), 'facultatif')}${field('Heure de fin', timeInput('endTime', v.endTime), 'facultatif')}</div>
       ${field('Durée réelle de lecture', durationInput('d', initialDuration), 'Vide : calculée à partir des heures, sinon inconnue.')}
-      <div class="pair">${field('Page de départ', numInput('pageStart', v.pageStart))}${field('Page de fin', numInput('pageEnd', v.pageEnd))}</div>
+      ${field('Support et suivi de cette session', `<select name="mode" id="f-mode">${options(MODES, mode)}</select>`)}
+      <div class="pair" id="page-fields">${fields(first, mode, ...(original(mode) || [startAt(first, mode), null]))}</div>
       ${field('Note', `<textarea name="note" rows="2">${esc(v.note)}</textarea>`)}
       ${prev && prev.source === 'timer' ? '<small class="muted">Session chronométrée : modifier la date, les heures ou la durée remplace le détail des pauses.</small>' : ''}
       ${submit(prev ? 'Enregistrer les modifications' : 'Ajouter la session')}
       ${prev ? `<button type="button" class="btn link danger-text" data-act="delete-session" data-id="${prev.id}">Supprimer cette session</button>` : ''}</form>`, {
       onSubmit: async (d, s) => {
         const durationMs = readDuration(d, 'd');
-        const input = { id: prev && prev.id, bookId: d.bookId, cycleId: d.cycleId, date: d.date, startTime: normalizeTime(d.startTime), endTime: normalizeTime(d.endTime), durationMs, pageStart: d.pageStart, pageEnd: d.pageEnd, note: d.note };
+        const [format, unit] = d.mode.split(':');
+        const input = { id: prev && prev.id, bookId: d.bookId, cycleId: d.cycleId, date: d.date, startTime: normalizeTime(d.startTime), endTime: normalizeTime(d.endTime), durationMs, format, unit, pageStart: d.pageStart, pageEnd: d.pageEnd, pctStart: d.pctStart, pctEnd: d.pctEnd, note: d.note };
         /* Si les horaires changent sans que la durée ait été retouchée, on ne conserve pas l'ancienne durée. */
         if (prev) {
           const sameDur = durationMs !== null && prev.durationMs !== null && Math.abs(durationMs - prev.durationMs) < 1000 || durationMs === null && prev.durationMs === null;
@@ -121,10 +145,21 @@
         if (r.reachedEnd) await proposeFinish(r.session.bookId, r.session.endDate);
       },
     });
-    sheet.el.querySelector('#f-bookId').onchange = (ev) => {
-      sheet.el.querySelector('#cycle-field').innerHTML = cycleField(ev.target.value);
-      if (!prev) { const p = startPage(ev.target.value); sheet.el.querySelector('#f-pageStart').value = p == null ? '' : p; }
+    const q = (x) => sheet.el.querySelector(x);
+    let shown = mode;
+    const redraw = (bid, next, keep) => {
+      const values = original(next) || (keep ? null : [startAt(bid, next), null]) || [null, null];
+      q('#page-fields').innerHTML = fields(bid, next, ...values);
+      shown = next;
     };
+    q('#f-bookId').onchange = (ev) => {
+      const bid = ev.target.value, m = modeOfBook(App.st.books[bid]);
+      q('#cycle-field').innerHTML = cycleField(bid);
+      q('#f-mode').value = m;
+      /* En modification, les valeurs d'origine sont conservées si le mode reste le même. */
+      redraw(bid, m, !!prev);
+    };
+    q('#f-mode').onchange = (ev) => { if (ev.target.value !== shown) redraw(q('#f-bookId').value, ev.target.value, !!prev); };
   };
   App.actions['add-session'] = (el) => App.openSession({ bookId: el.dataset.id, date: el.dataset.date });
   App.actions['edit-session'] = (el) => App.openSession({ id: el.dataset.id });
@@ -146,15 +181,18 @@
       <p class="muted">Remplissez seulement ce que vous savez. Un champ vide reste « inconnu », il ne vaut pas zéro.</p>
       ${prev ? `<input type="hidden" name="bookId" value="${first}"><p><strong>${esc(App.st.books[first].title)}</strong></p>` : bookSelect(first) + '<button type="button" class="btn link" data-newbook>Le livre n’est pas dans la liste</button>'}
       ${field('État', `<select name="status" id="f-status">${options([['finished', 'Terminé'], ['abandoned', 'Abandonné'], ['paused', 'En pause'], ['reading', 'En cours']], prev ? prev.status : 'finished')}</select>`)}
+      ${field('Support de cette lecture', `<select name="format" id="f-format">${options(Object.entries(E.FORMATS), prev ? E.cycleFormat(App.st, prev) : E.formatOf(App.st.books[first]))}</select>`)}
       <div class="pair">${field('Date de début', dateInput('startDate', prev && prev.startDate))}${field('Date de fin', dateInput('endDate', prev && prev.endDate))}</div>
       <fieldset><legend>Totaux pour toute cette lecture</legend>
-      ${own.length ? `<p class="sub">${plural(own.length, 'session détaillée', 'sessions détaillées')} : leurs valeurs sont comprises dans ces totaux, jamais comptées deux fois.</p>` : ''}
-      ${field('Pages lues', numInput('pages', d.pages))}<label class="check" id="all-wrap"><input type="checkbox" id="all-pages"> J’ai lu toutes les pages du livre</label>
+      ${own.length ? `<p class="sub">${plural(own.length, 'session détaillée', 'sessions détaillées')} : celles qui précèdent la saisie de ces totaux y sont comprises (jamais comptées deux fois) ; les lectures suivantes s’y ajoutent.</p>` : ''}
+      <div id="pages-wrap">${field('Pages lues', numInput('pages', d.pages))}<label class="check" id="all-wrap"><input type="checkbox" id="all-pages"> J’ai lu toutes les pages du livre</label></div>
+      <div id="pct-wrap">${field('Part du livre lue (%)', percentInput('pct', d.pct), 'Position atteinte pendant cette lecture, si vous la connaissez.')}</div>
       ${field('Temps total de lecture', durationInput('t', d.durationMs))}${field('Nombre de sessions', numInput('sessions', d.sessions))}</fieldset>
       ${submit('Enregistrer la lecture')}
       ${prev ? '<button type="button" class="btn link danger-text" data-del>Supprimer cette lecture et ses sessions</button>' : ''}</form>`, {
       onSubmit: async (data, s) => {
-        const r = E.saveCycle(App.st, { id: prev && prev.id, bookId: data.bookId, status: data.status, startDate: data.startDate, endDate: data.endDate, pages: data.pages, durationMs: readDuration(data, 't'), sessions: data.sessions });
+        const shown = (id) => !s.el.querySelector(id).hidden;
+        const r = E.saveCycle(App.st, { id: prev && prev.id, bookId: data.bookId, status: data.status, format: data.format, pagesUnit: legacyPaper() ? 'paper' : undefined, startDate: data.startDate, endDate: data.endDate, pages: shown('#pages-wrap') ? data.pages : null, pct: shown('#pct-wrap') ? data.pct : null, durationMs: readDuration(data, 't'), sessions: data.sessions });
         if (r.errors.length) return s.error(r.errors);
         if (!(await confirmWarnings(r.warnings))) return;
         s.close();
@@ -162,12 +200,23 @@
       },
     });
     const q = (s) => sheet.el.querySelector(s);
-    const total = () => { const b = App.st.books[prev ? first : q('#f-bookId').value]; return b && b.pages; };
-    const sync = () => { q('#all-wrap').hidden = !total(); };
+    const chosen = () => App.st.books[prev ? first : q('#f-bookId').value];
+    /* Total saisi autrefois en équivalent papier pour une lecture numérique */
+    function legacyPaper() { return !!prev && d.pages != null && d.unit !== 'digital' && E.cycleFormat(App.st, prev) === 'digital' && q('#f-format').value === 'digital'; }
+    const total = () => { const b = chosen(); return b && E.totalFor(b, legacyPaper() ? 'paper' : q('#f-format').value, d); };
+    const sync = () => {
+      const b = chosen(), format = q('#f-format').value, digital = format === 'digital';
+      q('#all-wrap').hidden = !total();
+      q('#pages-wrap').hidden = digital && E.usesPercent(b) && d.pages == null;
+      q('#pct-wrap').hidden = d.pct == null && !(digital && (E.usesPercent(b) || E.formatOf(b) === 'paper'));
+      q('#pages-wrap .field span').textContent = !digital ? 'Pages papier lues' : legacyPaper() ? 'Pages papier lues (équivalent)' : 'Pages numériques lues';
+    };
     sync();
+    /* Un nombre saisi dans l'autre unité n'est pas repris tel quel. */
+    q('#f-format').onchange = () => { q('#all-pages').checked = false; q('#f-pages').value = ''; sync(); };
     q('#all-pages').onchange = (ev) => { if (ev.target.checked) q('#f-pages').value = total(); };
     if (!prev) {
-      q('#f-bookId').onchange = () => { q('#all-pages').checked = false; sync(); };
+      q('#f-bookId').onchange = () => { q('#all-pages').checked = false; q('#f-pages').value = ''; q('#f-pct').value = ''; q('#f-format').value = E.formatOf(chosen()); sync(); };
       q('[data-newbook]').onclick = () => { sheet.close(); App.openBookForm({}, { after: (nid) => App.openCycle({ bookId: nid }) }); };
     } else {
       q('[data-del]').onclick = async () => {
@@ -202,17 +251,55 @@
     if (!(await App.run(E.setStatus(App.st, id, status), 'Statut mis à jour.'))) App.render();
   };
   App.actions['set-page'] = (el) => {
-    const b = App.st.books[el.dataset.id];
-    App.sheet('Page actuelle', `<form novalidate>${field('Vous en êtes à la page', numInput('page', E.progressOf(App.st, b).page), 'Corrige la progression sans créer de session ni ajouter de pages aux statistiques.')}${submit('Enregistrer')}</form>`, {
+    const b = App.st.books[el.dataset.id], percent = E.usesPercent(b), p = E.progressOf(App.st, b);
+    const initial = percent ? pctField(p.percent) : '';
+    const digital = p.format === 'digital', shown = p.page == null ? null : Math.round(p.page);
+    const input = percent ? percentInput('page', p.percent, { ref: b.pages }) : numInput('page', shown, digital && p.total ? 'sur ' + p.total : '');
+    const kept = percent ? initial : shown === null ? '' : String(shown);
+    App.sheet(percent ? 'Position actuelle' : 'Page actuelle', `<form novalidate>${field(percent ? 'Vous en êtes à (%)' : digital ? 'Vous en êtes à la page numérique' : 'Vous en êtes à la page', input, 'Corrige la progression sans créer de session ni ajouter de pages aux statistiques.')}${submit('Enregistrer')}</form>`, {
       small: true,
       onSubmit: async (d, s) => {
+        /* Valeur inchangée : rien à écrire, la donnée d'origine reste exacte. */
+        if (kept !== '' && d.page === kept) return s.close();
         const r = E.setManualPage(App.st, b.id, d.page);
         if (r.errors.length) return s.error(r.errors);
-        s.close(); await App.run(r, 'Page mise à jour.');
-        if (b.pages && Number(d.page) === b.pages) await proposeFinish(b.id, today());
+        s.close(); await App.run(r, percent ? 'Position mise à jour.' : 'Page mise à jour.');
+        if (r.reachedEnd) await proposeFinish(b.id, today());
       },
     });
   };
+  /* Changement de support ou de suivi : la position convertie est confirmée, et peut être corrigée. */
+  function askPosition(change, prev, next, opts) {
+    return new Promise((resolve) => {
+      let answer = null;
+      const percent = change.unit === 'percent', digital = E.formatOf(next) === 'digital', total = E.totalFor(next, E.formatOf(next));
+      const before = change.from === 'percent' ? pctText(change.before.pct) : change.before.page != null ? `page ${change.fromFormat === 'digital' ? 'numérique ' : ''}${Math.round(change.before.page)}` : pctText(change.before.pct);
+      const input = percent ? percentInput('position', change.proposed, { ref: next.pages }) : numInput('position', change.proposed, total ? 'sur ' + total : '');
+      App.sheet('Confirmer votre position', `<form novalidate>
+        <p>Vous passez à un suivi <strong>${E.FORMATS[E.formatOf(next)].toLowerCase()} ${percent ? 'en pourcentage' : digital ? 'en pages numériques' : 'en pages'}</strong>. Position actuelle : <strong>${esc(before)}</strong>.</p>
+        ${field(percent ? 'Position dans le nouveau suivi (%)' : digital ? 'Page numérique actuelle' : 'Page dans le nouveau suivi', input, change.proposed === null ? 'Conversion impossible sans nombre de pages : saisissez la valeur, ou laissez vide si vous ne la connaissez pas.' : 'Corrigez si votre liseuse ou votre édition indique autre chose.')}
+        <p class="sub">L’historique de vos sessions n’est pas modifié.</p>${submit('Confirmer')}</form>`, {
+        small: true,
+        onSubmit: async (d, s) => {
+          const check = E.changeSupport(App.st, prev, next, d.position, Date.now(), opts);
+          if (check.errors.length) return s.error(check.errors);
+          answer = d.position; s.close();
+        },
+        onClose: () => resolve(answer),
+      });
+    });
+  }
+  /* Nouveau total numérique alors que des saisies utilisent l'ancien : correction ou autre pagination ? */
+  function askPagination(q) {
+    return new Promise((resolve) => {
+      let answer = null;
+      const s = App.sheet('Pages numériques modifiées', `<p>Le nombre de pages numériques passe de <strong>${q.from}</strong> à <strong>${q.to || 'inconnu'}</strong>. ${q.count >= 2 ? `${q.count} saisies passées utilisent` : 'Une saisie passée utilise'} l’ancien nombre.</p>
+        <div class="menu-list"><button type="button" class="row menu" data-choice="new"><span class="grow"><strong>La pagination a changé</strong><span class="sub">Autre liseuse, police ou édition : le passé garde ${q.from} pages.</span></span></button>
+        <button type="button" class="row menu" data-choice="fix"><span class="grow"><strong>Je corrige une erreur</strong><span class="sub">Les saisies passées sont recalculées avec le nouveau nombre.</span></span></button></div>`,
+        { small: true, onClose: () => resolve(answer) });
+      s.body.onclick = (ev) => { const b = ev.target.closest('[data-choice]'); if (b) { answer = b.dataset.choice; s.close(); } };
+    });
+  }
   App.actions['delete-book'] = async (el) => {
     const b = App.st.books[el.dataset.id];
     const n = E.sessionsOfBook(App.st, b.id).length, c = E.cyclesOf(App.st, b.id).length;
@@ -254,7 +341,11 @@
     const sheet = App.sheet(prev ? 'Modifier la fiche' : 'Nouveau livre', `<form novalidate>
       ${initial.source ? `<p class="note">Informations trouvées via ${esc(Books.SOURCES[initial.source])}. Vérifiez-les, surtout le nombre de pages de votre édition.</p>` : ''}
       ${field('Titre', text('title', v.title, 'required'))}${field('Auteur(s)', text('authors', v.authors.join(', ')), 'Séparez plusieurs noms par une virgule.')}
-      <div class="pair">${field('Nombre de pages', numInput('pages', v.pages))}${field('ISBN', text('isbn', v.isbn, 'inputmode="numeric" autocomplete="off"'))}</div>
+      ${field('Format', `<select name="format" id="f-format">${options([['paper', 'Papier'], ['digital', 'Numérique (ebook)']], v.format || 'paper')}</select>`)}
+      <div id="tracking-wrap">${field('Suivi de lecture', `<select name="tracking" id="f-tracking">${options([['percent', 'En pourcentage'], ['pages', 'En pages numériques']], v.format === 'digital' ? v.tracking || 'percent' : 'percent')}</select>`, 'Intégrale dont les pages recommencent à chaque tome ? Choisissez le pourcentage. Modifiable à tout moment.')}
+      ${field('Pages de l’édition numérique', numInput('digitalPages', v.digitalPages), 'Total affiché par votre liseuse. Facultatif en suivi par pourcentage.')}</div>
+      <div class="pair">${field('Pages édition papier', numInput('pages', v.pages))}${field('ISBN', text('isbn', v.isbn, 'inputmode="numeric" autocomplete="off"'))}</div>
+      <small class="muted" id="pages-hint">Facultatif pour un ebook : les pages papier servent aux équivalents estimés.</small>
       ${field('Genre(s)', text('genres', v.genres.join(', ')), 'Le premier sert à la répartition par genre.')}
       <div class="pair">${field('Saga', text('series', v.series))}${field('Tome', text('volume', v.volume))}</div>
       <div class="pair">${field('Éditeur', text('publisher', v.publisher))}${field('Date de publication', text('publishedDate', v.publishedDate, 'placeholder="2024 ou 2024-03-15"'))}</div>
@@ -272,13 +363,39 @@
         if (r.isbnWarning) warnings.push(r.isbnWarning);
         const twin = !prev && E.findDuplicateBook(App.st, r.book);
         if (twin) warnings.push(`« ${twin.title} » est déjà dans votre bibliothèque. Pour une relecture, ouvrez sa fiche et touchez « Relire ».`);
-        if (prev && r.book.pages && E.sessionsOfBook(App.st, prev.id).some((x) => Math.max(x.pageStart || 0, x.pageEnd || 0) > r.book.pages)) warnings.push('Des sessions dépassent ce nombre de pages. La progression sera plafonnée à 100 % ; les pages lues restent inchangées.');
+        let repaginate = false;
+        const pagination = prev && App.st.books[prev.id] && E.paginationQuestion(App.st, App.st.books[prev.id], r.book);
+        if (pagination) {
+          const choice = await askPagination(pagination);
+          if (choice === null) return;
+          repaginate = choice === 'new';
+        }
+        if (prev) {
+          const exceeds = (format, total) => total && E.sessionsOfBook(App.st, prev.id).some((x) => E.sessionFormat(App.st, x) === format && !x.total && Math.max(x.pageStart || 0, x.pageEnd || 0) > total);
+          if (exceeds('paper', r.book.pages) || (!repaginate && exceeds('digital', r.book.digitalPages))) warnings.push('Des sessions dépassent ce nombre de pages. La progression sera plafonnée à 100 % ; les pages lues restent inchangées.');
+        }
         if (!(await confirmWarnings(warnings))) return;
+        App.ui.readPage = null;
         r.book.cover = await keepCover(r.book.cover);
+        if (prev && App.st.books[prev.id]) {
+          const blocked = E.changeSupport(App.st, App.st.books[prev.id], r.book, undefined, Date.now(), { repaginate }).errors;
+          if (blocked.length) return s.error(blocked);
+        }
+        const change = prev && App.st.books[prev.id] && E.supportChange(App.st, App.st.books[prev.id], r.book, repaginate);
+        let position = '';
+        if (change) {
+          position = await askPosition(change, App.st.books[prev.id], r.book, { repaginate });
+          if (position === null) return;
+        }
         /* Les données ont pu changer pendant l'attente : repartir de la version à jour. */
         const latest = prev && App.st.books[prev.id];
         if (prev && !latest) return s.error(['Ce livre a été supprimé entre-temps.']);
         const ops = [E.put('books', latest ? { ...r.book, status: latest.status, currentCycleId: latest.currentCycleId, rating: latest.rating, review: latest.review } : { ...r.book, status: 'to_read' })];
+        if (latest) {
+          const support = E.changeSupport(App.st, latest, r.book, position, Date.now(), { repaginate });
+          if (support.errors.length) return s.error(support.errors);
+          ops.push(...support.ops);
+        }
         const status = prev ? null : d.status;
         if (status && status !== 'to_read') {
           const next = E.applyOps(App.st, ops);
@@ -291,6 +408,8 @@
       },
     });
     const q = (s) => sheet.el.querySelector(s);
+    const digital = () => { const on = q('#f-format').value === 'digital'; q('#tracking-wrap').hidden = !on; q('#pages-hint').hidden = !on; };
+    q('#f-format').onchange = digital; digital();
     const preview = () => { q('#cover-preview').innerHTML = cover({ title: q('#f-title').value || 'Titre', authors: [], cover: coverValue }, 'lg'); };
     q('#cover-file').onchange = async (ev) => {
       if (!ev.target.files[0]) return;
@@ -451,7 +570,7 @@
   App.actions.goals = () => {
     const g = E.goalsOf(App.st);
     const row = (key, label, unit) => { const v = g[key] || {}; return `<div class="goal-row"><label class="check"><input type="checkbox" name="on-${key}" ${v.on ? 'checked' : ''}> ${label}</label><span><input type="number" name="v-${key}" id="f-v-${key}" inputmode="numeric" min="1" value="${v.value || ''}" aria-label="${label}, en ${unit}"><em>${unit}</em></span></div>`; };
-    App.sheet('Objectifs facultatifs', `<form novalidate><p class="muted">Cochez ceux qui vous motivent. Aucune notification, aucun reproche.</p>
+    App.sheet('Objectifs facultatifs', `<form novalidate><p class="muted">Cochez ceux qui vous motivent. Aucune notification, aucun reproche.</p><p class="sub">Temps et livres terminés comptent tous les formats. Les objectifs de pages comptent les pages papier, équivalents estimés des ebooks compris. Une lecture numérique sans équivalent papier n’y compte pas, et les pages numériques ne sont jamais additionnées.</p>
       <h3>Livres</h3>${row('booksYear', 'Par an', 'livres')}<h3>Pages</h3>${row('pagesDay', 'Par jour', 'pages')}${row('pagesWeek', 'Par semaine', 'pages')}${row('pagesMonth', 'Par mois', 'pages')}
       <h3>Temps de lecture</h3>${row('minutesDay', 'Par jour', 'min')}${row('minutesWeek', 'Par semaine', 'min')}${row('minutesMonth', 'Par mois', 'min')}${submit('Enregistrer')}</form>`, {
       onSubmit: async (d, s) => {
