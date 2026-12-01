@@ -113,6 +113,25 @@
      arrondi intermédiaire, et signalés comme estimés. */
   const FORMATS = { paper: 'Papier', digital: 'Numérique' };
   const formatOf = (x) => (x && x.format === 'digital' ? 'digital' : 'paper');
+  /* ---------- Intégrales ----------
+     L'intégrale (kind « omnibus ») regroupe des tomes : elle n'est jamais comptée comme un livre.
+     Un tome est un livre ordinaire, avec sa numérotation locale (firstPage, lastPage), ses limites dans
+     l'intégrale (bounds) et une copie des totaux de celle-ci (host). Une session de tome peut porter, en
+     plus ou à la place des valeurs du tome, une position dans l'intégrale (g). Rien n'est réparti au hasard :
+     sans limites connues, la part d'un tome reste inconnue. */
+  const isOmni = (b) => !!b && b.kind === 'omnibus';
+  const isVolume = (b) => !!(b && b.omnibusId);
+  const localFormat = (b) => (b && b.format === 'digital' ? 'digital' : 'paper');
+  const blank = (v) => v === null || v === undefined;
+  /* Numérotation d'un tome : première et dernière page affichées. */
+  function spanOf(book, format, own) {
+    if (own && own.lb) return { first: own.lb[0] ?? 0, last: own.lb[1] ?? null };
+    const mine = format === localFormat(book);
+    const first = mine && !blank(book.firstPage) ? book.firstPage : null;
+    const count = (format === 'digital' ? book.digitalPages : book.pages) || null;
+    const last = mine && !blank(book.lastPage) ? book.lastPage : count ? (first ? first + count - 1 : count) : null;
+    return { first: first ?? 0, last };
+  }
   const trackingOf = (b) => (b && b.format === 'digital' && b.tracking !== 'pages' ? 'percent' : 'pages');
   const usesPercent = (b) => trackingOf(b) === 'percent';
   const unitOf = (s) => (s && s.unit === 'percent' ? 'percent' : 'pages');
@@ -134,8 +153,79 @@
 
   const fmtOf = (x, book) => (FORMATS[x.format] ? x.format : formatOf(book));
   /* Nombre de pages de l'édition d'un support ; une saisie antérieure à un changement de pagination garde son total. */
-  const totalFor = (book, format, own) => (!book ? null : format === 'digital' ? (own && own.total) || book.digitalPages || null : book.pages || null);
-  const rangeOf = (s) => (unitOf(s) === 'pages' && s.pageStart != null && s.pageEnd != null && s.pageEnd >= s.pageStart ? s.pageEnd - s.pageStart : null);
+  /* total : plus grand numéro de page possible ; count : nombre de pages à lire (identiques hors tomes). */
+  const totalFor = (book, format, own) => {
+    if (!book) return null;
+    if (book.host) return (own && own.total) || spanOf(book, format, own).last;
+    return format === 'digital' ? (own && own.total) || book.digitalPages || null : book.pages || null;
+  };
+  const countFor = (book, format, own) => {
+    const total = totalFor(book, format, own);
+    if (!book || !book.host || total === null) return total;
+    const n = total - spanOf(book, format, own).first;
+    return n > 0 ? n : null;
+  };
+  /* Part (en %) atteinte à une page donnée */
+  const pageShare = (book, format, page, total, own) => {
+    const first = book && book.host ? spanOf(book, format, own).first : 0;
+    return total > first && page != null ? Math.max(0, Math.min(100, ((page - first) / (total - first)) * 100)) : null;
+  };
+  const pageAt = (book, format, pct, total) => {
+    const first = book && book.host ? spanOf(book, format).first : 0;
+    return Math.round(first + ((total - first) * pct) / 100);
+  };
+  /* Valeur dans l'intégrale (globale) convertie en pourcentage */
+  const hostTotal = (book, format) => (book && book.host ? (format === 'digital' ? book.host.digitalPages : book.host.pages) || null : null);
+  const globalPct = (book, g, format, value) => {
+    if (blank(value)) return null;
+    if (g.unit === 'percent') return value;
+    const total = g.total || hostTotal(book, format);
+    return total ? Math.min(100, (value / total) * 100) : null;
+  };
+  /* Part de l'intégrale parcourue par une session de tome (points de %) */
+  function globalDelta(s, book) {
+    if (!s.g || blank(s.g.start) || blank(s.g.end) || s.g.end < s.g.start) return null;
+    const f = fmtOf(s, book), a = globalPct(book, s.g, f, s.g.start), z = globalPct(book, s.g, f, s.g.end);
+    return a === null || z === null ? null : snap(z - a);
+  }
+  /* Limites du tome dans l'unité demandée : { from, to } ou null si l'une des deux est inconnue. */
+  function boundsOf(book, g, format) {
+    const b = book && book.bounds;
+    if (!b) return null;
+    const pair = (from, to) => (!blank(from) && !blank(to) && to > from ? { from, to } : null);
+    const pages = format === 'digital' ? pair(b.digitalStart, b.digitalEnd) : pair(b.pageStart, b.pageEnd);
+    if (g.unit === 'pages' && !g.total && pages) return { ...pages, unit: 'pages' };
+    const pct = pair(b.pctStart, b.pctEnd);
+    if (pct) return { ...pct, unit: 'percent' };
+    const total = hostTotal(book, format);
+    return pages && total ? { from: (pages.from / total) * 100, to: Math.min(100, (pages.to / total) * 100), unit: 'percent' } : null;
+  }
+  /* Position (% du tome) correspondant à une valeur globale, si les limites sont connues. */
+  function volumeShareAt(book, g, format, value) {
+    const bd = isVolume(book) || (book && book.host) ? boundsOf(book, g, format) : null;
+    if (!bd || blank(value)) return null;
+    const v = bd.unit === g.unit && (g.unit === 'percent' || !g.total) ? value : globalPct(book, g, format, value);
+    return v === null ? null : snap(Math.max(0, Math.min(100, ((v - bd.from) / (bd.to - bd.from)) * 100)));
+  }
+  /* Part du tome couverte par la position globale ; « inside » : la session tient dans les limites. */
+  function volumeDelta(s, book) {
+    if (!s.g || blank(s.g.start) || blank(s.g.end) || s.g.end < s.g.start) return null;
+    const f = fmtOf(s, book), bd = boundsOf(book, s.g, f);
+    if (!bd) return null;
+    const a = volumeShareAt(book, s.g, f, s.g.start), z = volumeShareAt(book, s.g, f, s.g.end);
+    if (a === null || z === null || (z === a && s.g.end > s.g.start)) return null;
+    const same = bd.unit === s.g.unit && (s.g.unit === 'percent' || !s.g.total);
+    const lo = same ? s.g.start : globalPct(book, s.g, f, s.g.start), hi = same ? s.g.end : globalPct(book, s.g, f, s.g.end);
+    return { share: snap(z - a), inside: lo >= bd.from - 0.5 && hi <= bd.to + 0.5 };
+  }
+  const hasLocal = (s) => (unitOf(s) === 'percent' ? !blank(s.pctStart) || !blank(s.pctEnd) : !blank(s.pageStart) || !blank(s.pageEnd));
+  function rangeOf(s) {
+    if (unitOf(s) !== 'pages') return null;
+    if (s.pageStart != null && s.pageEnd != null) return s.pageEnd >= s.pageStart ? s.pageEnd - s.pageStart : null;
+    /* Sans pages propres au tome : les pages globales de l'intégrale font foi. */
+    const g = s.g;
+    return g && g.unit === 'pages' && !blank(g.start) && !blank(g.end) && g.end >= g.start ? g.end - g.start : null;
+  }
   /* Pages papier réellement lues, et pages numériques réellement lues */
   const pagesOf = (s, book) => (fmtOf(s, book) === 'paper' ? rangeOf(s) : null);
   const digitalOf = (s, book) => (fmtOf(s, book) === 'digital' ? rangeOf(s) : null);
@@ -143,43 +233,93 @@
   const pctDelta = (s) => (unitOf(s) === 'percent' && s.pctStart != null && s.pctEnd != null && s.pctEnd >= s.pctStart ? snap(s.pctEnd - s.pctStart) : null);
   /* Part du livre parcourue, quel que soit le mode, quand elle est calculable */
   function sharePctOf(s, book) {
-    if (unitOf(s) === 'percent') return pctDelta(s);
-    const n = rangeOf(s), total = totalFor(book, fmtOf(s, book), s);
-    return n !== null && total ? Math.min(100, (n / total) * 100) : null;
+    const local = unitOf(s) === 'percent' ? pctDelta(s) : s.pageStart != null && s.pageEnd != null ? rangeOf(s) : null;
+    if (unitOf(s) === 'percent' && local !== null) return local;
+    if (unitOf(s) === 'pages') {
+      const n = local !== null ? local : book && book.host ? null : rangeOf(s), total = countFor(book, fmtOf(s, book), s);
+      if (n !== null && total) return Math.min(100, (n / total) * 100);
+    }
+    const d = s.g ? volumeDelta(s, book) : null;
+    if (d) return d.share;
+    /* Pages globales sans limites : leur nombre rapporté aux pages du tome */
+    if (s.g && !hasLocal(s) && !boundsOf(book, s.g, fmtOf(s, book))) {
+      const n = rangeOf(s), total = countFor(book, fmtOf(s, book), s);
+      if (n !== null && total) return Math.min(100, (n / total) * 100);
+    }
+    return null;
   }
   /* Équivalent papier estimé d'une lecture numérique */
   function estPagesOf(s, book) {
-    if (pagesOf(s, book) !== null || !book || !book.pages) return null;
+    if (pagesOf(s, book) !== null || !book) return null;
     const share = sharePctOf(s, book);
-    return share === null ? null : (book.pages * share) / 100;
+    const d = s.g && !hasLocal(s) ? volumeDelta(s, book) : null;
+    if (share !== null && book.pages && !(d && !d.inside)) return (book.pages * share) / 100;
+    /* À défaut : part de l'intégrale appliquée à ses pages papier */
+    const global = s.g && book.host && book.host.pages ? globalDelta(s, book) : null;
+    if (global !== null) return (book.host.pages * global) / 100;
+    return share !== null && book.pages ? (book.pages * share) / 100 : null;
   }
   /* Pages au format papier : comptées ou, à défaut, équivalent estimé */
   const anyPagesOf = (s, book) => pagesOf(s, book) ?? estPagesOf(s, book);
   /* Progression enregistrée, sans équivalent papier possible */
-  const unconverted = (s, book) => anyPagesOf(s, book) === null && (pctDelta(s) !== null || digitalOf(s, book) !== null);
+  const unconverted = (s, book) => anyPagesOf(s, book) === null && (pctDelta(s) !== null || digitalOf(s, book) !== null || globalDelta(s, book) !== null);
+  /* Position atteinte à la fin d'une session, dans le livre ou le tome */
+  function endOfSession(s, book) {
+    const percent = unitOf(s) === 'percent', end = percent ? s.pctEnd : s.pageEnd;
+    const global = () => (s.g && !blank(s.g.end) ? volumeShareAt(book, s.g, fmtOf(s, book), s.g.end) : null);
+    if (end != null) {
+      if (percent) return { page: null, pct: end };
+      /* Page du tome sans longueur connue : les limites dans l'intégrale donnent la part atteinte. */
+      return { page: end, pct: book && book.host && countFor(book, fmtOf(s, book), s) === null ? global() : null };
+    }
+    const pct = global();
+    return pct === null ? null : { page: null, pct };
+  }
 
   /* Position dans une lecture : la donnée la plus récente (session, correction manuelle) fait foi.
      percent : pourcentage et équivalent papier ; pages : page dans la pagination actuelle du livre. */
   /* source : fiche d'origine, quand « book » est une vue dans un autre support ou mode. */
+  /* Tome : « local » est la dernière page du tome connue, dans sa propre numérotation. */
   function position(st, book, cycle, source = book) {
+    const r = rawPosition(st, book, cycle, source);
+    if (!source.host || !cycle) return r;
+    const format = formatOf(book);
+    let local = null;
+    for (const s of sessionsOfCycle(st, cycle.id)) {
+      if (unitOf(s) === 'pages' && s.pageEnd != null && fmtOf(s, source) === format && (!local || sessionKey(s) >= local.k)) local = { k: sessionKey(s), page: s.pageEnd };
+    }
+    const m = cycle.manualPage;
+    if (m && m.page != null && fmtOf(m, source) === format && (!local || m.at >= local.k)) local = { k: m.at, page: m.page };
+    return { ...r, local: local ? local.page : null };
+  }
+  function rawPosition(st, book, cycle, source) {
     const none = { page: null, pct: null };
     if (!cycle) return none;
     const target = formatOf(book);
-    const record = (own, format, page, pct) => ({ page: page ?? null, pct: pct ?? null, format, total: totalFor(book, format, own) });
+    const record = (own, format, page, pct) => ({ page: page ?? null, pct: pct ?? null, format, total: totalFor(book, format, own), own });
     let best = null;
-    for (const s of sessionsOfCycle(st, cycle.id)) {
-      const percent = unitOf(s) === 'percent', end = percent ? s.pctEnd : s.pageEnd;
-      if (end == null) continue;
+    const list = sessionsOfCycle(st, cycle.id);
+    for (const s of list) {
+      const end = endOfSession(s, source);
+      if (!end) continue;
       const k = sessionKey(s);
-      if (!best || k >= best.k) best = { k, ...record(s, fmtOf(s, source), percent ? null : end, percent ? end : null) };
+      if (!best || k >= best.k) best = { k, ...record(s, fmtOf(s, source), end.page, end.pct) };
     }
     const m = cycle.manualPage;
-    if (m && (!best || m.at >= best.k)) best = { k: m.at, ...record(m, fmtOf(m, source), m.page, m.pct) };
+    if (m && (!best || m.at >= best.k)) {
+      const share = m.g ? volumeShareAt(source, m.g, fmtOf(m, source), m.g.end) : null;
+      if (!m.g) best = { k: m.at, ...record(m, fmtOf(m, source), m.page, m.pct) };
+      else if (share !== null) best = { k: m.at, ...record(m, fmtOf(m, source), null, share) };
+    }
     const d = cycle.declared;
     if (!best && d && d.pct != null) best = record(d, target, null, d.pct);
     if (!best && d && d.pages != null) best = record(d, d.unit === 'digital' ? 'digital' : 'paper', d.pages, null);
-    if (!best) { if (cycle.status === 'finished') return none; best = { page: 0, pct: 0, format: target, total: totalFor(book, target) }; }
-    const native = best.page != null && best.total ? Math.min(100, (best.page / best.total) * 100) : null;
+    if (!best) {
+      /* Tome lu sans position exploitable : inconnue plutôt que « au début ». */
+      if (cycle.status === 'finished' || (book.host && list.length)) return none;
+      best = { page: book.host ? spanOf(book, target).first : 0, pct: 0, format: target, total: totalFor(book, target) };
+    }
+    const native = best.page != null && best.total ? pageShare(book, best.format, best.page, best.total, best.own) : null;
     if (usesPercent(book)) {
       const pct = best.pct ?? native;
       return { page: pct != null && book.pages ? (book.pages * pct) / 100 : null, pct };
@@ -187,12 +327,12 @@
     const total = totalFor(book, target);
     if (best.page != null && best.format === target && best.total === total) {
       const page = total ? Math.min(best.page, total) : best.page;
-      return { page, pct: total ? (page / total) * 100 : null };
+      return { page, pct: total ? pageShare(book, target, page, total) : null };
     }
-    if (best.page === 0) return { page: 0, pct: 0 };
+    if (best.pct === 0 || best.page === 0) return { page: book.host ? spanOf(book, target).first : 0, pct: 0 };
     /* Autre pagination ou saisie en % : la part lue reste exacte, la page est convertie. */
     const pct = best.pct ?? native;
-    return { page: pct != null && total ? Math.round((total * pct) / 100) : null, pct };
+    return { page: pct != null && total ? pageAt(book, target, pct, total) : null, pct };
   }
 
   function currentPage(st, book, cycle) {
@@ -207,22 +347,25 @@
   function progressOf(st, book) {
     const unit = trackingOf(book), format = formatOf(book), cycle = currentCycle(st, book);
     const total = unit === 'percent' ? book.pages || null : totalFor(book, format);
-    const pos = book.status === 'to_read' ? { page: unit === 'percent' ? (total ? 0 : null) : 0, pct: 0 } : position(st, book, cycle);
+    const first = book.host ? spanOf(book, format).first : 0;
+    const pos = book.status === 'to_read' ? { page: unit === 'percent' ? (total ? 0 : null) : first, pct: 0 } : position(st, book, cycle);
     let page = book.status === 'to_read' ? pos.page : currentPage(st, book, cycle);
     let percent;
     if (unit === 'percent') {
       percent = pos.pct;
       if (book.status === 'finished' && percent === null) { percent = 100; page = total; }
     } else if (book.status === 'finished') percent = 100;
-    else if (total && page != null) percent = Math.min(100, (page / total) * 100);
+    else if (total && page != null) percent = pageShare(book, format, page, total);
     /* Édition numérique sans nombre de pages : une part saisie en % reste connue. */
-    else percent = format === 'digital' && book.status !== 'to_read' && pos.pct > 0 ? pos.pct : null;
+    else percent = book.host ? pos.pct : format === 'digital' && book.status !== 'to_read' && pos.pct > 0 ? pos.pct : null;
     const done = book.status === 'finished';
     const remainingPct = done ? 0 : percent === null ? null : snap(100 - percent);
     const remaining = !total ? null : done ? 0 : unit === 'percent' ? (percent === null ? null : (total * remainingPct) / 100) : page == null ? null : Math.max(0, total - page);
     const paper = format === 'digital' ? book.pages || null : null;
     const eq = paper === null ? null : { total: paper, page: percent === null ? null : (paper * percent) / 100, remaining: remainingPct === null ? null : (paper * remainingPct) / 100 };
-    return { unit, format, page, total, percent, remaining, remainingPct, eq };
+    /* Ancien tome redevenu indépendant : il se présente comme un livre ordinaire. */
+    const local = !isVolume(book) ? undefined : book.status === 'to_read' ? null : pos.local ?? null;
+    return { unit, format, page, total, percent, remaining, remainingPct, eq, ...(isVolume(book) ? { local, localLast: spanOf(book, format).last, localFirst: first } : {}) };
   }
 
   /* ---------- Fiches ---------- */
@@ -262,19 +405,61 @@
       addedAt: (prev && prev.addedAt) || input.addedAt || now,
       updatedAt: now,
     };
+    omnibusFields(book, input, prev, errors);
     return { errors, book, isbnWarning: isbn && !isbnValid(isbn) ? 'Cet ISBN semble incorrect (clé de contrôle invalide).' : '' };
+  }
+
+  const BOUNDS = ['pctStart', 'pctEnd', 'pageStart', 'pageEnd', 'digitalStart', 'digitalEnd'];
+  function readBounds(raw, errors = []) {
+    const out = {};
+    for (const k of BOUNDS) {
+      const pct = k.startsWith('pct'), v = pct ? parsePercent(raw && raw[k]) : intOrNull(raw && raw[k]);
+      if (v === null) continue;
+      if (Number.isNaN(v) || !(v >= 0 && v <= (pct ? 100 : 100000))) errors.push(pct ? 'Les limites en pourcentage doivent être comprises entre 0 et 100.' : 'Les limites en pages doivent être des nombres entiers positifs.');
+      else out[k] = v;
+    }
+    for (const k of ['pct', 'page', 'digital']) if (out[k + 'Start'] !== undefined && out[k + 'End'] !== undefined && out[k + 'End'] <= out[k + 'Start']) errors.push('La fin d’un tome dans l’intégrale doit être après son début.');
+    return Object.keys(out).length ? out : null;
+  }
+  /* Champs propres aux intégrales et aux tomes, conservés lors d'une modification. */
+  function omnibusFields(book, input, prev, errors) {
+    const get = (k) => (input[k] !== undefined ? input[k] : prev ? prev[k] : undefined);
+    if (get('kind') === 'omnibus') {
+      const entry = get('entry');
+      book.kind = 'omnibus';
+      book.entry = entry === 'local' ? 'local' : entry === 'pages' || book.format !== 'digital' ? 'pages' : 'percent';
+      book.tracking = book.format !== 'digital' ? null : book.entry === 'percent' ? 'percent' : 'pages';
+      const round = get('roundId');
+      if (safeId(round)) book.roundId = round;
+      return;
+    }
+    const host = get('host'), omnibusId = get('omnibusId');
+    if (!host || typeof host !== 'object') return;
+    if (safeId(omnibusId)) book.omnibusId = omnibusId;
+    book.host = { pages: posInt(host.pages) || null, digitalPages: posInt(host.digitalPages) || null };
+    book.order = posInt(get('order')) ?? 0;
+    for (const [k, l] of [['firstPage', 'La première page'], ['lastPage', 'La dernière page']]) {
+      const v = intOrNull(get(k));
+      if (v !== null && !(v >= 0 && v <= 100000)) errors.push(`${l} du tome doit être un nombre entier positif, ou vide.`);
+      else if (v !== null) book[k] = v;
+    }
+    if (book.firstPage !== undefined && book.lastPage !== undefined && book.lastPage <= book.firstPage) errors.push('La dernière page du tome doit être après sa première page.');
+    const bounds = readBounds(get('bounds'), errors);
+    if (bounds) book.bounds = bounds;
   }
 
   function findDuplicateBook(st, b) {
     const isbn = b.isbn ? toIsbn13(b.isbn) : '';
     const key = norm(b.title) + '|' + norm((b.authors || [])[0]);
-    return Object.values(st.books).find((x) => x.id !== b.id && (
+    return Object.values(st.books).find((x) => x.id !== b.id && isOmni(x) === isOmni(b) && (
       (isbn && x.isbn && toIsbn13(x.isbn) === isbn) ||
       (norm(x.title) + '|' + norm(x.authors[0]) === key && !(isbn && x.isbn)))) || null;
   }
 
-  function newCycle(bookId, status, startDate, now) {
-    return { id: uid('c'), bookId, status, startDate, endDate: null, startAuto: !!startDate, manualPage: null, declared: null, createdAt: now, updatedAt: now };
+  const roundOf = (st, book) => (isVolume(book) && st.books[book.omnibusId] && st.books[book.omnibusId].roundId) || null;
+  function newCycle(st, bookId, status, startDate, now) {
+    const round = roundOf(st, st.books[bookId]);
+    return { id: uid('c'), bookId, status, startDate, endDate: null, startAuto: !!startDate, manualPage: null, declared: null, ...(round ? { round } : {}), createdAt: now, updatedAt: now };
   }
 
   /* Changement de statut. Relire un livre terminé crée un nouveau cycle ; rien n'est effacé. */
@@ -291,14 +476,14 @@
     const endDate = opts.endDate !== undefined ? opts.endDate : today;
     if (endDate && (!isDate(endDate) || endDate > today)) return { errors: ['La date de fin est invalide ou dans le futur.'], ops: [] };
     if (status === 'reading') {
-      if (!cycle || cycle.status === 'finished' || opts.newCycle) cycle = newCycle(bookId, 'reading', today, now);
+      if (!cycle || cycle.status === 'finished' || opts.newCycle) cycle = newCycle(st, bookId, 'reading', today, now);
       else { cycle.status = 'reading'; cycle.endDate = null; if (!cycle.startDate && !cycle.declared) { cycle.startDate = today; cycle.startAuto = true; } }
       currentId = cycle.id;
     } else if (status === 'paused') {
-      if (!cycle || cycle.status === 'finished') cycle = newCycle(bookId, 'paused', today, now);
+      if (!cycle || cycle.status === 'finished') cycle = newCycle(st, bookId, 'paused', today, now);
       cycle.status = 'paused'; cycle.endDate = null; currentId = cycle.id;
     } else if (status === 'finished' || status === 'abandoned') {
-      if (!cycle) cycle = newCycle(bookId, status, null, now);
+      if (!cycle) cycle = newCycle(st, bookId, status, null, now);
       if (endDate && cycle.startDate && endDate < cycle.startDate) return { errors: ['La date de fin précède la date de début.'], ops: [] };
       const alreadySame = cycle.status === status;
       cycle.status = status;
@@ -363,16 +548,17 @@
   }
   /* Données saisies dans la pagination numérique actuelle (sans total propre) */
   function paginationData(st, book) {
-    const sessions = sessionsOfBook(st, book.id).filter((s) => unitOf(s) === 'pages' && fmtOf(s, book) === 'digital' && !s.total);
+    const sessions = sessionsOfBook(st, book.id).filter((s) => unitOf(s) === 'pages' && fmtOf(s, book) === 'digital' && !s.total && !s.lb && (s.pageStart != null || s.pageEnd != null));
     const cycles = cyclesOf(st, book.id).filter((c) => (c.manualPage && c.manualPage.page != null && fmtOf(c.manualPage, book) === 'digital' && !c.manualPage.total) ||
       (c.declared && c.declared.unit === 'digital' && !c.declared.total));
     return { sessions, cycles };
   }
   function paginationStamps(st, prev, next, now) {
-    const sessions = [], cycles = new Map(), total = prev.digitalPages;
-    if (!total || total === next.digitalPages) return { sessions, cycles };
+    const sessions = [], cycles = new Map(), total = numbering(prev).total;
+    if (!total || numbering(prev).key === numbering(next).key) return { sessions, cycles };
     const data = paginationData(st, prev);
-    for (const x of data.sessions) sessions.push({ ...x, total, updatedAt: now });
+    const span = prev.host ? { lb: [spanOf(prev, 'digital').first, total] } : {};
+    for (const x of data.sessions) sessions.push({ ...x, total, ...span, updatedAt: now });
     for (const c of data.cycles) {
       const m = c.manualPage, d = c.declared;
       cycles.set(c.id, { ...c, updatedAt: now,
@@ -381,11 +567,19 @@
     }
     return { sessions, cycles };
   }
+  /* Numérotation numérique d'une fiche : son dernier numéro, et une clé qui change avec elle. */
+  function numbering(b) {
+    if (!b.host) return { total: b.digitalPages || null, key: String(b.digitalPages || '') };
+    const x = spanOf(b, 'digital');
+    return { total: x.last, key: x.first + '-' + x.last };
+  }
   /* Faut-il demander si le nouveau nombre de pages numériques corrige une erreur ou change de pagination ? */
   function paginationQuestion(st, prev, next) {
-    if (!prev.digitalPages || prev.digitalPages === next.digitalPages) return null;
+    const a = numbering(prev), b = numbering(next);
+    /* Même dernier numéro lorsqu'un ancien tome change de nature : la pagination n'a pas changé. */
+    if (!a.total || a.key === b.key || (!!prev.host !== !!next.host && a.total === b.total)) return null;
     const d = paginationData(st, prev), count = d.sessions.length + d.cycles.length;
-    return count ? { from: prev.digitalPages, to: next.digitalPages || null, count } : null;
+    return count ? { from: a.total, to: b.total, count } : null;
   }
   /* L'historique reste intact : on note le support d'origine, puis la position confirmée.
      answer : valeur confirmée dans la nouvelle unité ('' si inconnue).
@@ -517,7 +711,11 @@
     }
     const cycle = prev
       ? { ...prev, status, format, startDate, endDate, startAuto: prev.startAuto && prev.startDate === startDate, declared, updatedAt: now }
-      : { ...newCycle(book.id, status, startDate, now), format, startAuto: false, endDate, declared };
+      : { ...newCycle(st, book.id, status, startDate, now), format, startAuto: false, endDate, declared };
+    if (!prev && cycle.round) {
+      const round = st.cycles[cycle.round], last = endDate || startDate;
+      if (round && round.startDate && last && last < round.startDate) delete cycle.round;
+    }
     const ops = [put('cycles', cycle)];
     const cur = currentCycle(st, book);
     if (prev ? book.currentCycleId === prev.id : !cur) ops.push(put('books', { ...book, currentCycleId: cycle.id, status, updatedAt: now }));
@@ -580,6 +778,34 @@
     return t;
   }
 
+  /* Position dans l'intégrale saisie avec une session de tome : { unit, start, end } ou null. */
+  function readGlobal(raw, book, format, errors) {
+    if (!raw) return null;
+    const percent = raw.unit !== 'pages', read = percent ? parsePercent : intOrNull;
+    const start = read(raw.start), end = read(raw.end);
+    if (start === null && end === null) return null;
+    const own = posInt(raw.total) > 0 ? raw.total : null, total = percent ? 100 : own || hostTotal(book, format);
+    const bad = [start, end].some((v) => v !== null && !(v >= 0 && v <= (total || 100000)));
+    if (bad) errors.push(percent ? 'Les pourcentages de l’intégrale doivent être compris entre 0 et 100.' : `Les pages de l’intégrale doivent être des nombres entiers${total ? ` entre 0 et ${total}` : ' positifs'}.`);
+    else if (start !== null && end !== null && end < start) errors.push('La position atteinte dans l’intégrale ne peut pas précéder la position de départ.');
+    return { unit: percent ? 'percent' : 'pages', start, end, ...(own && !percent ? { total: own } : {}) };
+  }
+  function boundsWarnings(book, g, format) {
+    const bd = boundsOf(book, g, format);
+    if (!bd) return [];
+    const conv = (v) => (bd.unit === g.unit && (g.unit === 'percent' || !g.total) ? v : globalPct(book, g, format, v));
+    const out = [g.start !== null && conv(g.start) < bd.from - 0.5, g.end !== null && conv(g.end) > bd.to + 0.5];
+    return out[0] || out[1] ? [`La position saisie dans l’intégrale sort des limites connues de « ${book.title} ». Vérifiez le tome choisi, ou répartissez la session sur deux tomes.`] : [];
+  }
+  /* La session atteint-elle la fin du livre ou du tome ? */
+  function reachesEnd(book, s) {
+    const total = totalFor(book, fmtOf(s, book), s);
+    if (unitOf(s) === 'percent' && s.pctEnd === 100) return true;
+    if (unitOf(s) === 'pages' && total && s.pageEnd === total) return true;
+    if (!s.g || s.g.end === null || s.g.end === undefined) return false;
+    return volumeShareAt(book, s.g, fmtOf(s, book), s.g.end) >= 100;
+  }
+
   /* Création ou modification d'une session (saisie rétroactive comprise). */
   function saveSession(st, input, now = Date.now()) {
     const errors = [], warnings = [], today = dateStr(now);
@@ -597,16 +823,21 @@
     const format = unit === 'percent' ? 'digital' : FORMATS[input.format] ? input.format : prev ? sessionFormat(st, prev) : formatOf(book);
     const pageStart = unit === 'pages' ? intOrNull(input.pageStart) : null, pageEnd = unit === 'pages' ? intOrNull(input.pageEnd) : null;
     const pctStart = unit === 'percent' ? parsePercent(input.pctStart) : null, pctEnd = unit === 'percent' ? parsePercent(input.pctEnd) : null;
+    const g = book.host ? readGlobal(input.g !== undefined ? input.g : prev && prev.bookId === book.id ? prev.g : null, book, format, errors) : null;
     if (Number.isNaN(pctStart) || Number.isNaN(pctEnd)) errors.push('Les pourcentages doivent être compris entre 0 et 100.');
     else if (pctStart !== null && pctEnd !== null && pctEnd < pctStart) errors.push('Le pourcentage de fin ne peut pas être inférieur au pourcentage de départ.');
     /* Une session modifiée reste dans la pagination où elle a été saisie. */
-    const keptTotal = unit === 'pages' && format === 'digital' && prev && unitOf(prev) === 'pages' && sessionFormat(st, prev) === 'digital' ? prev.total || null : null;
+    const same = !!prev && prev.bookId === book.id && unitOf(prev) === unit && sessionFormat(st, prev) === format;
+    const keptTotal = unit === 'pages' && format === 'digital' && same ? prev.total || null : null;
+    const keptSpan = same && prev.lb ? prev.lb : null;
     const total = totalFor(book, format, { total: keptTotal }), kind = format === 'digital' ? 'pages numériques' : 'pages papier';
     for (const [v, l] of [[pageStart, 'départ'], [pageEnd, 'fin']]) {
       if (v === null) continue;
       if (!(v >= 0 && v <= 100000)) errors.push(`La page de ${l} doit être un nombre entier positif.`);
-      else if (total && v > total) errors.push(`La page de ${l} (${v}) dépasse les ${total} ${kind} du livre. Corrigez la fiche si votre édition en compte davantage.`);
+      else if (total && v > total) errors.push(isVolume(book) ? `La page de ${l} (${v}) dépasse la dernière page du tome (${total}). Corrigez la fiche du tome, ou répartissez la session sur le tome suivant.` : `La page de ${l} (${v}) dépasse les ${total} ${kind} du livre. Corrigez la fiche si votre édition en compte davantage.`);
+      else if (book.host && v < spanOf(book, format).first) warnings.push(`La page de ${l} (${v}) précède la première page ${isVolume(book) ? 'du tome' : 'du livre'} (${spanOf(book, format).first}).`);
     }
+    if (g) warnings.push(...boundsWarnings(book, g, format));
     if (pageStart !== null && pageEnd !== null && pageEnd < pageStart) errors.push('La page de fin ne peut pas précéder la page de départ.');
     if (errors.length) return { errors, warnings, ops: [] };
 
@@ -622,8 +853,8 @@
       timing = manualTiming(date, startTime, endTime, durationMs);
       const latest = timing.endMs || (timing.startMs ? timing.startMs + (timing.durationMs || 0) : null);
       if (latest && latest > now + MIN) errors.push('Cette session se terminerait dans le futur.');
-      const ranged = unit === 'percent' ? pctStart !== null && pctEnd !== null : pageStart !== null && pageEnd !== null;
-      if (timing.durationMs === null && !ranged) errors.push(`Indiquez au moins une durée ou les ${unit === 'percent' ? 'pourcentages' : 'pages'} de départ et de fin.`);
+      const ranged = (unit === 'percent' ? pctStart !== null && pctEnd !== null : pageStart !== null && pageEnd !== null) || !!(g && g.start !== null && g.end !== null);
+      if (timing.durationMs === null && !ranged && !(prev && prev.group)) errors.push(`Indiquez au moins une durée ou les ${unit === 'percent' ? 'pourcentages' : 'pages'} de départ et de fin.`);
     }
     if (errors.length) return { errors, warnings, ops: [] };
 
@@ -633,7 +864,7 @@
     if (!cycle && input.cycleId !== 'new') cycle = currentCycle(st, book);
     const ops = [];
     if (!cycle) {
-      cycle = newCycle(book.id, 'reading', timing.date, now);
+      cycle = newCycle(st, book.id, 'reading', timing.date, now);
       if (!currentCycle(st, book)) ops.push(put('books', { ...book, status: 'reading', currentCycleId: cycle.id, updatedAt: now }));
       else cycle = { ...cycle, status: 'paused' };
       ops.push(put('cycles', cycle));
@@ -652,19 +883,22 @@
     const session = {
       id: prev ? prev.id : uid('s'), bookId: book.id, cycleId: cycle.id, source: unchanged ? prev.source : 'manual',
       ...timing, unit, format, pageStart, pageEnd, ...(unit === 'percent' ? { pctStart, pctEnd } : {}), ...(keptTotal ? { total: keptTotal } : {}), note: clean(input.note, 2000), createdAt: prev ? prev.createdAt : now, updatedAt: now,
+      ...(g ? { g } : {}), ...(keptSpan ? { lb: keptSpan } : {}),
+      ...(prev && prev.group ? { group: prev.group, ...(prev.splitEst && unchanged ? { splitEst: true } : {}) } : {}),
     };
     if (!unchanged) {
       for (const o of Object.values(st.sessions)) {
         if (o.id === session.id || o.bookId !== book.id) continue;
         const overlap = o.startMs && o.endMs && session.startMs && session.endMs && o.startMs < session.endMs && session.startMs < o.endMs;
-        const twin = o.date === session.date && unitOf(o) === unit && sessionFormat(st, o) === format && o.pageStart === session.pageStart && o.pageEnd === session.pageEnd && o.pctStart === session.pctStart && o.pctEnd === session.pctEnd &&
+        if (session.group && o.group === session.group) continue;
+        const twin = o.date === session.date && unitOf(o) === unit && sessionFormat(st, o) === format && o.pageStart === session.pageStart && o.pageEnd === session.pageEnd && o.pctStart === session.pctStart && o.pctEnd === session.pctEnd && JSON.stringify(o.g) === JSON.stringify(session.g) &&
           Math.round((o.durationMs || 0) / MIN) === Math.round((session.durationMs || 0) / MIN) && o.startTime === session.startTime;
         if (twin) { warnings.push('Une session identique existe déjà (même date, même progression, même durée).'); break; }
         if (overlap) { warnings.push('Cette session chevauche une autre session déjà enregistrée sur ce livre.'); break; }
       }
     }
     ops.push(put('sessions', session));
-    return { errors, warnings, ops, session, reachedEnd: cycle.status !== 'finished' && (pctEnd === 100 || !!(total && pageEnd === total)) };
+    return { errors, warnings, ops, session, reachedEnd: cycle.status !== 'finished' && reachesEnd(book, session) };
   }
 
   /* ---------- Chronomètre : uniquement des horodatages persistés ---------- */
@@ -675,20 +909,29 @@
   }
   const isPaused = (a) => !!a && a.segments[a.segments.length - 1][1] != null;
 
-  function startTimer(st, bookId, start, now = Date.now()) {
+  function startTimer(st, bookId, start, now = Date.now(), globalStart = null) {
     if (activeOf(st)) return { errors: ['Une session est déjà en cours. Terminez-la avant d’en démarrer une autre.'], ops: [] };
     const book = st.books[bookId];
     if (!book) return { errors: ['Choisissez un livre.'], ops: [] };
-    const unit = trackingOf(book), percent = unit === 'percent';
+    /* Tome : le départ peut être donné dans le tome, dans l'intégrale, les deux ou aucun. */
+    const volume = isVolume(book), errors = [];
+    /* { pct } : départ exprimé en pourcentage du tome */
+    const ownPct = volume && !!start && typeof start === 'object';
+    if (ownPct) start = start.pct;
+    const g = volume && globalStart ? readGlobal({ ...globalStart, end: null }, book, formatOf(book), errors) : null;
+    if (errors.length) return { errors, ops: [] };
+    const empty = start === null || start === undefined || String(start).trim() === '';
+    /* Pour un tome, une valeur de départ est toujours une page du tome. */
+    const unit = !volume ? trackingOf(book) : ownPct ? 'percent' : !empty ? 'pages' : g ? g.unit : trackingOf(book), percent = unit === 'percent';
     const p = percent ? null : intOrNull(start), pct = percent ? parsePercent(start) : null, total = totalFor(book, formatOf(book));
     if (percent && Number.isNaN(pct)) return { errors: ['La position de départ doit être un pourcentage entre 0 et 100.'], ops: [] };
-    if (!percent && (p === null || !(p >= 0) || (total && p > total))) return { errors: [total ? `La page de départ doit être un nombre entier entre 0 et ${total}.` : 'Indiquez la page de départ, en nombre entier (0 au début du livre).'], ops: [] };
+    if (!percent && !(volume && empty) && (p === null || !(p >= 0) || (total && p > total))) return { errors: [total ? `La page de départ doit être un nombre entier entre 0 et ${total}.` : 'Indiquez la page de départ, en nombre entier (0 au début du livre).'], ops: [] };
     const before = { status: book.status, currentCycleId: book.currentCycleId };
     const cur = currentCycle(st, book);
     const r = setStatus(st, bookId, 'reading', { now });
     if (r.errors.length) return r;
     const active = {
-      id: uid('s'), bookId, cycleId: r.cycle.id, unit, format: formatOf(book), pageStart: p, ...(percent ? { pctStart: pct } : {}), segments: [[now, null]], endRequestedMs: null, updatedAt: now,
+      id: uid('s'), bookId, cycleId: r.cycle.id, unit, format: formatOf(book), pageStart: p, ...(percent ? { pctStart: pct } : {}), ...(g ? { g } : {}), segments: [[now, null]], endRequestedMs: null, updatedAt: now,
       restore: { book: before, cycle: cur && cur.id === r.cycle.id ? cur : null, created: !cur || cur.id !== r.cycle.id },
     };
     return { errors: [], ops: [...r.ops, putMeta('active', active)], active };
@@ -731,19 +974,21 @@
     const requested = a.endRequestedMs || now;
     const endMs = input.endMs != null ? input.endMs : requested;
     const errors = [];
-    const unit = unitOf(a), percent = unit === 'percent';
+    const unit = book.host && ['pages', 'percent'].includes(input.unit) ? input.unit : unitOf(a), percent = unit === 'percent';
     const format = a.format || formatOf(book), total = totalFor(book, format);
     const pageStart = percent ? null : intOrNull(input.pageStart !== undefined ? input.pageStart : a.pageStart);
     const pageEnd = percent ? null : intOrNull(input.pageEnd);
     const pctStart = percent ? parsePercent(input.pctStart !== undefined ? input.pctStart : a.pctStart) : null;
     const pctEnd = percent ? parsePercent(input.pctEnd) : null;
+    const g = book.host ? readGlobal(input.g !== undefined ? input.g : a.g, book, format, errors) : null;
     if (percent) {
       if (Number.isNaN(pctStart) || Number.isNaN(pctEnd)) errors.push('Les pourcentages doivent être compris entre 0 et 100.');
       else if (pctStart !== null && pctEnd !== null && pctEnd < pctStart) errors.push('Le pourcentage atteint ne peut pas être inférieur au pourcentage de départ.');
     } else {
-      if (pageStart === null || !(pageStart >= 0)) errors.push('Indiquez la page de départ, en nombre entier.');
+      if (pageStart === null ? !book.host : !(pageStart >= 0)) errors.push('Indiquez la page de départ, en nombre entier.');
       if (pageEnd !== null && !(pageEnd >= 0)) errors.push('La page atteinte doit être un nombre entier positif.');
-      if (total && (pageStart > total || pageEnd > total)) errors.push(`Ce livre compte ${total} ${format === 'digital' ? 'pages numériques' : 'pages papier'}. Corrigez la fiche si votre édition en compte davantage.`);
+      if (isVolume(book) && total && (pageStart > total || pageEnd > total)) errors.push(`La dernière page de ce tome est ${total}. Corrigez sa fiche, ou répartissez la session sur le tome suivant.`);
+      else if (total && (pageStart > total || pageEnd > total)) errors.push(`Ce livre compte ${total} ${format === 'digital' ? 'pages numériques' : 'pages papier'}. Corrigez la fiche si votre édition en compte davantage.`);
       if (pageEnd !== null && pageEnd < pageStart) errors.push('La page atteinte ne peut pas précéder la page de départ.');
     }
     if (endMs > requested + 999) errors.push('L’heure de fin ne peut pas être dans le futur.');
@@ -756,10 +1001,10 @@
     const session = {
       id: a.id, bookId: a.bookId, cycleId: a.cycleId, source: 'timer', date: dateStr(startMs), endDate: parts[parts.length - 1].d,
       startTime: timeStr(startMs), endTime: timeStr(realEnd), startMs, endMs: realEnd, segments, durationMs, parts, estimated: false,
-      unit, format, pageStart, pageEnd, ...(percent ? { pctStart, pctEnd } : {}), note: clean(input.note, 2000), createdAt: now, updatedAt: now,
+      unit, format, pageStart, pageEnd, ...(percent ? { pctStart, pctEnd } : {}), ...(g ? { g } : {}), note: clean(input.note, 2000), createdAt: now, updatedAt: now,
     };
     const ops = [put('sessions', session), del('meta', 'active')];
-    return { errors, ops, session, reachedEnd: pctEnd === 100 || !!(total && pageEnd === total) };
+    return { errors, ops, session, warnings: g ? boundsWarnings(book, g, format) : [], reachedEnd: reachesEnd(book, session) };
   }
 
   /* ---------- Totaux d'une lecture (sessions + totaux déclarés, sans double compte) ---------- */
@@ -788,12 +1033,12 @@
     const rem = (declared, detailed) => (declared == null ? null : Math.max(0, snap(declared - detailed)));
     /* Total déclaré en pages numériques : les sessions en % y comptent à proportion de leur part. */
     const asDigital = d.pages != null && d.unit === 'digital';
-    const dTotal = asDigital ? totalFor(book, 'digital', d) : null;
+    const dTotal = asDigital ? countFor(book, 'digital', d) : null;
     const remDigi = asDigital ? rem(d.pages, within((s) => digi(s) ?? (dTotal && share(s) !== null ? (dTotal * share(s)) / 100 : 0))) : null;
     /* Part lue déclarée en pourcentage ou en pages numériques : ses pages papier sont des estimations */
     const fromPct = d.pages == null && d.pct != null;
     const paperDeclared = d.pages != null && !asDigital;
-    const refTotal = format === 'digital' ? totalFor(book, 'paper') : book.pages || null;
+    const refTotal = format === 'digital' ? countFor(book, 'paper') : book.pages || null;
     let remPct = null, remPages = null;
     if (asDigital) { remPct = dTotal ? Math.min(100, (remDigi / dTotal) * 100) : null; remPages = remPct !== null && book.pages ? (book.pages * remPct) / 100 : null; }
     else if (fromPct) { remPct = rem(d.pct, inPct); remPages = book.pages ? (book.pages * remPct) / 100 : null; }
@@ -876,7 +1121,7 @@
       .map((s) => ({ session: s, value: speed(share(s), s.durationMs) }));
     const digiSpeeds = sessions.filter((s) => digi(s) > 0 && s.durationMs >= MIN_SPEED_SAMPLE)
       .map((s) => ({ session: s, pph: speed(digi(s), s.durationMs) }));
-    const reached = (s) => { const total = totalFor(book, fmtOf(s, book), s); return unitOf(s) === 'percent' ? s.pctEnd ?? null : total && s.pageEnd != null ? Math.min(100, (s.pageEnd / total) * 100) : null; };
+    const reached = (s) => { const end = endOfSession(s, book); if (!end) return null; return end.pct ?? pageShare(book, fmtOf(s, book), end.page, totalFor(book, fmtOf(s, book), s), s); };
     const positions = sessions.map((s) => ({ session: s, pct: reached(s) })).filter((x) => x.pct !== null);
 
     const days = new Set();
@@ -903,7 +1148,8 @@
     const byShare = percentMode || (digitalMode && prog.remainingPct !== null && bookPctPerHour > 0);
     const bookDph = speed(sum(allAggs.map((a) => a.speedDigi)), sum(allAggs.map((a) => a.speedDigiMs)));
     const left = byShare ? prog.remainingPct : prog.remaining, leftRate = byShare ? bookPctPerHour : digitalMode ? bookDph : bookPph;
-    const amount = percentMode ? share : digitalMode ? (s) => (prog.total && share(s) !== null ? (prog.total * share(s)) / 100 : digi(s)) : pg;
+    const size = countFor(book, formatOf(book));
+    const amount = percentMode ? share : digitalMode ? (s) => (size && share(s) !== null ? (size * share(s)) / 100 : digi(s)) : pg;
     let remainingMs = null, eta = null;
     if (book.status !== 'finished' && left !== null && leftRate > 0) remainingMs = (left / leftRate) * HOUR;
     const target = percentMode ? prog.remainingPct : prog.remaining;
@@ -943,7 +1189,7 @@
     const days = new Map();
     const get = (d) => {
       let x = days.get(d);
-      if (!x) days.set(d, (x = { d, ms: 0, pages: 0, est: 0, noRef: 0, digi: 0, digiKnown: false, crossDigi: 0, digiPages: 0, digiMs: 0, pagesKnown: false, crossPages: 0, speedPages: 0, speedMs: 0, count: 0, sessions: [], books: new Set(), hist: [] }));
+      if (!x) days.set(d, (x = { groups: new Set(), d, ms: 0, pages: 0, est: 0, noRef: 0, digi: 0, digiKnown: false, crossDigi: 0, digiPages: 0, digiMs: 0, pagesKnown: false, crossPages: 0, speedPages: 0, speedMs: 0, count: 0, sessions: [], books: new Set(), hist: [] }));
       return x;
     };
     for (const s of Object.values(st.sessions)) {
@@ -951,7 +1197,9 @@
       const book = st.books[s.bookId], pages = anyPagesOf(s, book), digi = digitalOf(s, book), multi = s.parts.length > 1;
       for (const p of s.parts) {
         const x = get(p.d);
-        x.ms += p.ms || 0; x.count++; x.sessions.push(s); x.books.add(s.bookId);
+        x.ms += p.ms || 0; x.sessions.push(s); x.books.add(s.bookId);
+        if (!s.group || !x.groups.has(s.group)) x.count++;
+        if (s.group) x.groups.add(s.group);
         if (unconverted(s, book)) x.noRef++;
         if (digi !== null) {
           if (multi) x.crossDigi += digi;
@@ -1026,6 +1274,15 @@
     const book = (id) => perBook[id] || (perBook[id] = { id, ms: 0, pages: 0, digi: 0, finished: 0, touched: false });
     const hours = new Array(24).fill(0);
     let longestSession = null, bigSession = null;
+    const split = new Map();
+    /* Une session (ou l'ensemble des parts d'une session répartie) dans les moyennes et records */
+    const tally = (u) => {
+      count++; byFormat[u.format].count++;
+      if (u.ms !== null) { durSum += u.ms; durN++; }
+      if (u.pages !== null) { pgSum += u.pages; pgN++; }
+      if (u.ms > 0 && (!longestSession || u.ms > longestSession.value)) longestSession = { value: u.ms, d: u.d, bookId: u.timeBook };
+      if (u.pages > 0 && (!bigSession || u.pages > bigSession.value)) bigSession = { value: u.pages, est: u.est > 0, d: u.d, bookId: u.pageBook };
+    };
 
     for (const s of sessions) {
       const inside = s.parts.filter((p) => inP(p.d));
@@ -1055,13 +1312,20 @@
         } else excludedCross += pg;
       }
       if (inP(s.date)) {
-        count++; f.count++;
-        if (s.durationMs != null) { durSum += s.durationMs; durN++; }
-        if (pg !== null) { pgSum += pg; pgN++; }
-        if (s.durationMs > 0 && (!longestSession || s.durationMs > longestSession.value)) longestSession = { value: s.durationMs, d: s.date, bookId: s.bookId };
-        if (pg > 0 && (!bigSession || pg > bigSession.value)) bigSession = { value: pg, est: es > 0, d: s.date, bookId: s.bookId };
+        const u = { format: sessionFormat(st, s), d: s.date, ms: s.durationMs ?? null, pages: pg, est: es, timeBook: s.bookId, pageBook: s.bookId };
+        if (!s.group) tally(u);
+        else {
+          const g = split.get(s.group);
+          if (!g) split.set(s.group, u);
+          else {
+            if (u.ms !== null) { g.ms = (g.ms || 0) + u.ms; g.timeBook = u.timeBook; }
+            if (u.pages !== null) { g.pages = (g.pages || 0) + u.pages; g.est += u.est; g.pageBook = u.pageBook; }
+            if (u.d < g.d) g.d = u.d;
+          }
+        }
       }
     }
+    split.forEach(tally);
     for (const { c, a, format } of aggs) {
       const r = a.remainder;
       if (!r) continue;
@@ -1087,9 +1351,11 @@
       if (r.pair) { speedPages += r.pair.pages; speedMs += r.pair.ms; }
     }
 
-    const finished = aggs.filter((x) => !x.off && x.c.status === 'finished' && st.books[x.c.bookId] && (all || (x.c.endDate && inP(x.c.endDate))));
+    /* Une intégrale n'est pas un livre de plus : seuls ses tomes comptent. */
+    const counts = (x) => !x.off && x.c.status === 'finished' && st.books[x.c.bookId] && !isOmni(st.books[x.c.bookId]);
+    const finished = aggs.filter((x) => counts(x) && (all || (x.c.endDate && inP(x.c.endDate))));
     finished.forEach((x) => { const b = book(x.c.bookId); b.finished++; byFormat[x.format].finished++; });
-    const finishedUnknownDate = all ? finished.filter((x) => !x.c.endDate).length : aggs.filter((x) => !x.off && x.c.status === 'finished' && !x.c.endDate).length;
+    const finishedUnknownDate = all ? finished.filter((x) => !x.c.endDate).length : aggs.filter((x) => counts(x) && !x.c.endDate).length;
     const spans = finished.filter((x) => x.c.startDate && x.c.endDate).map((x) => daysInclusive(x.c.startDate, x.c.endDate));
     const finTimes = finished.filter((x) => x.a.ms !== null && x.a.ms > 0).map((x) => x.a.ms);
 
@@ -1127,7 +1393,7 @@
         for (const name of keysOf(bk)) {
           const k = norm(name) || name;
           const g = m.get(k) || { name, ms: 0, pages: 0, digi: 0, finished: 0, books: 0 };
-          g.ms += b.ms; g.pages += b.pages; g.digi += b.digi; g.finished += b.finished; g.books++; m.set(k, g);
+          g.ms += b.ms; g.pages += b.pages; g.digi += b.digi; g.finished += b.finished; if (!isOmni(bk)) g.books++; m.set(k, g);
         }
       }
       return [...m.values()].sort((a, b) => b.ms - a.ms || b.pages - a.pages || b.finished - a.finished || a.name.localeCompare(b.name, 'fr'));
@@ -1181,7 +1447,7 @@
     const years = new Set([today.slice(0, 4)]);
     for (const d of pre.days.keys()) years.add(d.slice(0, 4));
     for (const { c, a } of pre.aggs) {
-      if (c.status === 'finished' && c.endDate) years.add(c.endDate.slice(0, 4));
+      if (c.status === 'finished' && c.endDate && !isOmni(pre.st.books[c.bookId])) years.add(c.endDate.slice(0, 4));
       if (a.remainder && c.startDate && c.endDate && c.startDate.slice(0, 4) === c.endDate.slice(0, 4)) years.add(c.endDate.slice(0, 4));
     }
     return [...years].filter((y) => y <= today.slice(0, 4)).sort();
@@ -1202,7 +1468,7 @@
     const top = (list, k) => list.reduce((best, m) => (!best || m[k] > best[k] ? m : best), null);
     const byDigi = months.filter((m) => m.digi > 0);
     const bestMonth = byTime.length ? { ...top(byTime, 'ms'), by: 'ms' } : byPages.length ? { ...top(byPages, 'pages'), by: 'pages' } : byDigi.length ? { ...top(byDigi, 'digi'), by: 'digi' } : null;
-    const books = pre.aggs.filter(({ c, off }) => !off && c.status === 'finished' && c.endDate && c.endDate >= range.from && c.endDate <= range.to && c.endDate <= today && pre.st.books[c.bookId])
+    const books = pre.aggs.filter(({ c, off }) => !off && c.status === 'finished' && c.endDate && c.endDate >= range.from && c.endDate <= range.to && c.endDate <= today && pre.st.books[c.bookId] && !isOmni(pre.st.books[c.bookId]))
       .sort((a, b) => a.c.endDate.localeCompare(b.c.endDate) || a.c.createdAt - b.c.createdAt)
       .map(({ c, format }) => ({ book: pre.st.books[c.bookId], cycle: c, format }));
     const rated = [...new Map(books.filter((x) => x.book.rating >= 4).map((x) => [x.book.id, x.book])).values()];
@@ -1290,7 +1556,7 @@
   function exportData(st, now = Date.now()) {
     const { googleKey, ...settings } = settingsOf(st); /* la clé API reste sur l'appareil */
     return {
-      app: 'BookTempo', formatVersion: 3, exportedAt: new Date(now).toISOString(),
+      app: 'BookTempo', formatVersion: 4, exportedAt: new Date(now).toISOString(),
       books: Object.values(st.books), cycles: Object.values(st.cycles), sessions: Object.values(st.sessions),
       goals: goalsOf(st), settings, active: activeOf(st),
     };
@@ -1310,8 +1576,9 @@
   const frDate = (s) => (s ? s.split('-').reverse().join('/') : null);
   const hms = (ms) => { if (ms == null) return null; const t = Math.round(ms / 1000); return `${Math.floor(t / 3600)}:${pad(Math.floor((t % 3600) / 60))}:${pad(t % 60)}`; };
 
+  const omnibusCells = (st, b) => (isOmni(b) ? [b.title, null] : isVolume(b) && st.books[b.omnibusId] ? [st.books[b.omnibusId].title, b.order] : [null, null]);
   function sessionsCSV(st) {
-    const rows = [['Date', 'Date de fin', 'Livre', 'Auteur', 'Lecture n°', 'Heure de début', 'Heure de fin', 'Durée (h:mm:ss)', 'Durée (minutes)', 'Page de départ', 'Page de fin', 'Pages papier lues', 'Pages papier par heure', 'Saisie', 'Répartition à minuit estimée', 'Note', 'Support', 'Mode de suivi', 'Départ (%)', 'Fin (%)', 'Progression (points de %)', 'Pages papier estimées', 'Pages édition papier', 'Pages numériques lues', 'Pages édition numérique']];
+    const rows = [['Date', 'Date de fin', 'Livre', 'Auteur', 'Lecture n°', 'Heure de début', 'Heure de fin', 'Durée (h:mm:ss)', 'Durée (minutes)', 'Page de départ', 'Page de fin', 'Pages papier lues', 'Pages papier par heure', 'Saisie', 'Répartition à minuit estimée', 'Note', 'Support', 'Mode de suivi', 'Départ (%)', 'Fin (%)', 'Progression (points de %)', 'Pages papier estimées', 'Pages édition papier', 'Pages numériques lues', 'Pages édition numérique', 'Intégrale', 'Tome n°', 'Intégrale : unité', 'Intégrale : départ', 'Intégrale : fin', 'Session répartie', 'Durée répartie au prorata']];
     for (const s of Object.values(st.sessions).sort(bySessionTime)) {
       const b = st.books[s.bookId] || { title: '?', authors: [] };
       const n = cyclesOf(st, s.bookId).findIndex((c) => c.id === s.cycleId) + 1;
@@ -1319,24 +1586,27 @@
       rows.push([frDate(s.date), frDate(s.endDate), b.title, b.authors.join(', '), n || null, s.startTime, s.endTime, hms(s.durationMs),
         s.durationMs == null ? null : s.durationMs / MIN, s.pageStart, s.pageEnd, p, p !== null && s.durationMs > 0 ? speed(p, s.durationMs) : null,
         s.source === 'timer' ? 'Chronomètre' : 'Manuelle', s.estimated ? 'oui' : 'non', s.note,
-        FORMATS[sessionFormat(st, s)], trackingLabel(unitOf(s)), exact(s.pctStart), exact(s.pctEnd), exact(pctDelta(s)), estPagesOf(s, b), b.pages ?? null, digitalOf(s, b), fmtOf(s, b) === 'digital' ? totalFor(b, 'digital', s) : null]);
+        FORMATS[sessionFormat(st, s)], trackingLabel(unitOf(s)), exact(s.pctStart), exact(s.pctEnd), exact(pctDelta(s)), estPagesOf(s, b), b.pages ?? null, digitalOf(s, b), fmtOf(s, b) === 'digital' ? totalFor(b, 'digital', s) : null,
+        ...omnibusCells(st, b), ...(s.g ? [s.g.unit === 'percent' ? '%' : 'pages', exact(s.g.start), exact(s.g.end)] : [null, null, null]), s.group || null, s.splitEst ? 'oui' : null]);
     }
     return csv(rows);
   }
   function booksCSV(st, today) {
-    const rows = [['Titre', 'Auteur', 'ISBN', 'Genre', 'Saga', 'Tome', 'Statut', 'Lecture n°', 'État de la lecture', 'Début', 'Fin', 'Pages édition papier', 'Page actuelle (unité suivie)', 'Progression (%)', 'Pages au format papier (dont estimées)', 'Temps total (h:mm:ss)', 'Temps total (minutes)', 'Sessions', 'Jours de lecture', 'Durée moyenne (minutes)', 'Pages papier par heure (dont estimées)', 'Note /5', 'Avis', 'Format', 'Mode de suivi', 'Support de la lecture', 'dont pages estimées', 'Position (%)', '% par heure', 'Pages édition numérique', 'Pages numériques lues', 'Pages numériques par heure']];
+    const rows = [['Titre', 'Auteur', 'ISBN', 'Genre', 'Saga', 'Tome', 'Statut', 'Lecture n°', 'État de la lecture', 'Début', 'Fin', 'Pages édition papier', 'Page actuelle (unité suivie)', 'Progression (%)', 'Pages au format papier (dont estimées)', 'Temps total (h:mm:ss)', 'Temps total (minutes)', 'Sessions', 'Jours de lecture', 'Durée moyenne (minutes)', 'Pages papier par heure (dont estimées)', 'Note /5', 'Avis', 'Format', 'Mode de suivi', 'Support de la lecture', 'dont pages estimées', 'Position (%)', '% par heure', 'Pages édition numérique', 'Pages numériques lues', 'Pages numériques par heure', 'Type', 'Intégrale', 'Ordre dans l’intégrale', 'Première page du tome', 'Dernière page du tome', 'Début dans l’intégrale (%)', 'Fin dans l’intégrale (%)', 'Début (page papier de l’intégrale)', 'Fin (page papier de l’intégrale)', 'Début (page numérique de l’intégrale)', 'Fin (page numérique de l’intégrale)']];
     const format = (b) => FORMATS[formatOf(b)];
     for (const b of Object.values(st.books).sort((x, y) => x.title.localeCompare(y.title, 'fr'))) {
       const cycles = cyclesOf(st, b.id);
       const base = [b.title, b.authors.join(', '), b.isbn, b.genres.join(', '), b.series, b.volume, STATUS_LABEL[b.status]];
-      if (!cycles.length) { rows.push([...base, null, null, null, null, b.pages, null, null, null, null, null, null, null, null, null, b.rating, b.review, format(b), trackingLabel(trackingOf(b)), null, null, null, null, b.digitalPages ?? null, null, null]); continue; }
+      const bd = b.bounds || {};
+      const tail = [isOmni(b) ? 'Intégrale' : isVolume(b) ? 'Tome' : 'Livre', ...omnibusCells(st, b), b.firstPage ?? null, b.lastPage ?? null, ...BOUNDS.map((k) => (k.startsWith('pct') ? exact(bd[k]) : bd[k] ?? null))];
+      if (!cycles.length) { rows.push([...base, null, null, null, null, b.pages, null, null, null, null, null, null, null, null, null, b.rating, b.review, format(b), trackingLabel(trackingOf(b)), null, null, null, null, b.digitalPages ?? null, null, null, ...tail]); continue; }
       cycles.forEach((c, i) => {
         const s = bookStats(st, b.id, c.id, today);
         const raw = currentPage(st, b, c), page = raw === null ? null : Math.round(raw);
         const total = totalFor(b, formatOf(b));
         const pct = usesPercent(b) ? position(st, b, c).pct : total && page != null ? Math.min(100, (page / total) * 100) : null;
         rows.push([...base, i + 1, STATUS_LABEL[c.status], frDate(c.startDate), frDate(c.endDate), b.pages, page, pct,
-          s.pagesRead, hms(s.totalMs), s.totalMs == null ? null : s.totalMs / MIN, s.count || (s.countComplete ? 0 : null), s.readingDays, s.avgMs == null ? null : s.avgMs / MIN, s.pph, b.rating, b.review, format(b), trackingLabel(trackingOf(b)), FORMATS[cycleFormat(st, c)], s.pagesEst, exact(usesPercent(b) ? pct : null), s.pctPerHour, b.digitalPages ?? null, s.digiRead, s.dph]);
+          s.pagesRead, hms(s.totalMs), s.totalMs == null ? null : s.totalMs / MIN, s.count || (s.countComplete ? 0 : null), s.readingDays, s.avgMs == null ? null : s.avgMs / MIN, s.pph, b.rating, b.review, format(b), trackingLabel(trackingOf(b)), FORMATS[cycleFormat(st, c)], s.pagesEst, exact(usesPercent(b) ? pct : null), s.pctPerHour, b.digitalPages ?? null, s.digiRead, s.dph, ...tail]);
       });
     }
     return csv(rows);
@@ -1358,6 +1628,13 @@
   const posInt = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
 
   const pctValue = (v) => (num(v) !== null && v >= 0 && v <= 100 ? v : null);
+  const readG = (g) => {
+    if (!g || !['percent', 'pages'].includes(g.unit)) return null;
+    const v = g.unit === 'percent' ? pctValue : posInt;
+    const start = v(g.start), z = v(g.end), end = start !== null && z !== null && z < start ? null : z;
+    return start === null && end === null ? null : { unit: g.unit, start, end, ...(g.unit === 'pages' && posInt(g.total) > 0 ? { total: g.total } : {}) };
+  };
+  const readSpan = (v) => (Array.isArray(v) && v.length === 2 && posInt(v[0]) !== null && (v[1] === null || posInt(v[1]) !== null) ? { lb: [v[0], v[1]] } : {});
   function readSession(x) {
     if (!x || !safeId(x.id) || !safeId(x.bookId) || !safeId(x.cycleId) || !isDate(x.date)) return null;
     const durationMs = num(x.durationMs) !== null && x.durationMs >= 0 ? x.durationMs : null;
@@ -1372,7 +1649,9 @@
     const unit = x.unit === 'percent' ? 'percent' : 'pages';
     const ps = unit === 'pages' ? posInt(x.pageStart) : null, pe = unit === 'pages' ? posInt(x.pageEnd) : null;
     const a = pctValue(x.pctStart), z = pctValue(x.pctEnd);
+    const g = readG(x.g);
     return {
+      ...(g ? { g } : {}), ...(safeId(x.group) ? { group: x.group } : {}), ...(x.splitEst ? { splitEst: true } : {}), ...readSpan(x.lb),
       unit, ...(FORMATS[x.format] ? { format: x.format } : {}), ...(unit === 'percent' ? { pctStart: a, pctEnd: a !== null && z !== null && z < a ? null : z } : {}),
       ...(unit === 'pages' && posInt(x.total) > 0 ? { total: x.total } : {}),
       id: x.id, bookId: x.bookId, cycleId: x.cycleId, source: x.source === 'timer' ? 'timer' : 'manual', date: x.date, endDate: parts[parts.length - 1].d,
@@ -1386,9 +1665,10 @@
     const d = x.declared;
     const declared = d && typeof d === 'object' ? { pages: posInt(d.pages), durationMs: num(d.durationMs), sessions: posInt(d.sessions), ...(pctValue(d.pct) === null ? {} : { pct: d.pct }), ...(num(d.at) === null ? {} : { at: d.at }), ...(d.unit === 'digital' ? { unit: 'digital' } : {}), ...(posInt(d.total) > 0 ? { total: d.total } : {}) } : null;
     const m = x.manualPage, page = m ? posInt(m.page) : null, pct = m ? pctValue(m.pct) : null;
-    const manualPage = m && num(m.at) !== null && (page !== null || pct !== null) ? { page, ...(pct === null ? {} : { pct }), ...(FORMATS[m.format] ? { format: m.format } : {}), ...(posInt(m.total) > 0 ? { total: m.total } : {}), at: m.at } : null;
+    const mg = m ? readG(m.g) : null;
+    const manualPage = m && num(m.at) !== null && (page !== null || pct !== null || mg) ? { page, ...(pct === null ? {} : { pct }), ...(FORMATS[m.format] ? { format: m.format } : {}), ...(posInt(m.total) > 0 ? { total: m.total } : {}), ...(m.init ? { init: true } : {}), ...(mg ? { g: mg } : {}), at: m.at } : null;
     return {
-      ...(FORMATS[x.format] ? { format: x.format } : {}),
+      ...(FORMATS[x.format] ? { format: x.format } : {}), ...(safeId(x.round) ? { round: x.round } : {}),
       id: x.id, bookId: x.bookId, status: x.status, startDate: isDate(x.startDate) ? x.startDate : null, endDate: isDate(x.endDate) ? x.endDate : null,
       startAuto: !!x.startAuto, manualPage,
       declared: declared && (declared.pages !== null || declared.durationMs !== null || declared.sessions !== null || declared.pct !== undefined) ? declared : null,
@@ -1398,7 +1678,8 @@
   function readActive(x) {
     if (!x || !safeId(x.id) || !safeId(x.bookId) || !safeId(x.cycleId) || !Array.isArray(x.segments) || !x.segments.length) return null;
     if (!x.segments.every((g, i) => Array.isArray(g) && num(g[0]) !== null && (num(g[1]) !== null || (g[1] === null && i === x.segments.length - 1)))) return null;
-    const kind = x.unit === 'percent' ? { unit: 'percent', pageStart: null, pctStart: pctValue(x.pctStart) } : { unit: 'pages', pageStart: posInt(x.pageStart) || 0 };
+    const g = readG(x.g);
+    const kind = { ...(x.unit === 'percent' ? { unit: 'percent', pageStart: null, pctStart: pctValue(x.pctStart) } : { unit: 'pages', pageStart: g || x.pageStart === null ? posInt(x.pageStart) : posInt(x.pageStart) || 0 }), ...(g ? { g } : {}) };
     return { id: x.id, bookId: x.bookId, cycleId: x.cycleId, ...kind, ...(FORMATS[x.format] ? { format: x.format } : {}), segments: x.segments.map((g) => [g[0], g[1]]), endRequestedMs: num(x.endRequestedMs), updatedAt: num(x.updatedAt) || 0, restore: null };
   }
 
@@ -1407,11 +1688,11 @@
     if (!raw || raw.app !== 'BookTempo' || !Array.isArray(raw.books) || !Array.isArray(raw.cycles) || !Array.isArray(raw.sessions)) {
       return { errors: ['Ce fichier n’est pas une sauvegarde BookTempo.'] };
     }
-    if (raw.formatVersion > 3) return { errors: ['Sauvegarde créée par une version plus récente de BookTempo.'] };
+    if (raw.formatVersion > 4) return { errors: ['Sauvegarde créée par une version plus récente de BookTempo.'] };
     const report = { books: 0, cycles: 0, sessions: 0, duplicates: 0, updated: 0, invalid: 0 };
     let next = mode === 'replace' ? emptyState() : applyOps(st, []);
     if (mode === 'replace') for (const id of ['settings', 'drive']) if (st.meta[id]) next.meta[id] = st.meta[id]; /* propres à l'appareil */
-    const bookMap = {}, cycleMap = {};
+    const bookMap = {}, cycleMap = {}, added = [];
     /* Sauvegardes antérieures : répartir le nombre de pages unique entre les deux éditions. */
     const migrated = new Map();
     for (const x of raw.books) {
@@ -1422,9 +1703,20 @@
       if (r.errors.length) { report.invalid++; continue; }
       const b = { ...r.book, id: x.id, status: STATUS.includes(x.status) ? x.status : 'to_read', currentCycleId: safeId(x.currentCycleId) ? x.currentCycleId : null, addedAt: num(x.addedAt) || now };
       const existing = next.books[b.id] || (mode === 'merge' ? findDuplicateBook(next, b) : null);
-      if (!existing) { next.books[b.id] = b; bookMap[x.id] = b.id; report.books++; continue; }
+      if (!existing) { next.books[b.id] = b; bookMap[x.id] = b.id; report.books++; added.push(b.id); continue; }
       bookMap[x.id] = existing.id;
-      if (existing.id === b.id && b.updatedAt > existing.updatedAt) { next.books[b.id] = b; report.updated++; } else report.duplicates++;
+      if (existing.id === b.id && b.updatedAt > existing.updatedAt) { next.books[b.id] = b; added.push(b.id); report.updated++; continue; }
+      report.duplicates++;
+      /* Livre déjà présent seul, rangé dans une intégrale dans le fichier : le rattachement est repris. */
+      if (b.omnibusId && !existing.host) {
+        next.books[existing.id] = { ...existing, omnibusId: b.omnibusId, host: b.host, order: b.order, ...(b.firstPage !== undefined ? { firstPage: b.firstPage } : {}), ...(b.lastPage !== undefined ? { lastPage: b.lastPage } : {}), ...(b.bounds ? { bounds: b.bounds } : {}) };
+        added.push(existing.id);
+      }
+    }
+    /* Les liens vers l'intégrale suivent les correspondances de l'import. */
+    for (const id of added) {
+      const b = next.books[id];
+      if (b.omnibusId && bookMap[b.omnibusId] && bookMap[b.omnibusId] !== b.omnibusId) next.books[id] = { ...b, omnibusId: bookMap[b.omnibusId] };
     }
     const sameDeclared = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     for (const x of raw.cycles) {
@@ -1437,8 +1729,10 @@
       cycleMap[originalId] = existing.id;
       if (existing.id === c.id && c.updatedAt > existing.updatedAt) { next.cycles[c.id] = c; report.updated++; } else report.duplicates++;
     }
+    for (const c of Object.values(next.cycles)) if (c.round && cycleMap[c.round] && cycleMap[c.round] !== c.round) next.cycles[c.id] = { ...c, round: cycleMap[c.round] };
+    for (const b of Object.values(next.books)) if (b.roundId && cycleMap[b.roundId] && cycleMap[b.roundId] !== b.roundId) next.books[b.id] = { ...b, roundId: cycleMap[b.roundId] };
     const fileFormats = new Map(raw.books.filter(Boolean).map((b) => [b.id, formatOf(b)]));
-    const fingerprint = (s) => [s.bookId, s.format || '', s.date, s.startMs || s.startTime, s.pageStart, s.pageEnd, s.pctStart ?? '', s.pctEnd ?? '', s.durationMs == null ? '' : Math.round(s.durationMs / 1000)].join('|');
+    const fingerprint = (s) => [s.bookId, s.format || '', s.date, s.startMs || s.startTime, s.pageStart, s.pageEnd, s.pctStart ?? '', s.pctEnd ?? '', s.g ? [s.g.unit, s.g.start, s.g.end].join('~') : '', s.group || '', s.durationMs == null ? '' : Math.round(s.durationMs / 1000)].join('|');
     const prints = new Set(Object.values(next.sessions).map(fingerprint));
     for (const x of raw.sessions) {
       const s = readSession(x);
@@ -1454,7 +1748,8 @@
     for (const b of Object.values(next.books)) {
       if (b.currentCycleId && cycleMap[b.currentCycleId]) b.currentCycleId = cycleMap[b.currentCycleId];
       const c = next.cycles[b.currentCycleId];
-      if (!c || c.bookId !== b.id) {
+      /* Un livre « à lire » peut n'avoir aucune lecture en cours (relecture d'une intégrale). */
+      if ((!c || c.bookId !== b.id) && !(b.omnibusId && b.status === 'to_read' && !b.currentCycleId)) {
         const own = cyclesOf(next, b.id), last = own[own.length - 1];
         next.books[b.id] = { ...b, currentCycleId: last ? last.id : null };
       }
@@ -1495,6 +1790,7 @@
     cyclesOf, sessionsOfCycle, sessionsOfBook, currentCycle, currentPage, progressOf, pagesOf, bySessionTime, speed,
     FORMATS, formatOf, trackingOf, usesPercent, unitOf, sessionFormat, cycleFormat, parsePercent, pctDelta, estPagesOf, anyPagesOf, sharePctOf, position,
     totalFor, digitalOf, paginationQuestion, migrate,
+    isOmni, isVolume, spanOf, countFor, pageShare, boundsOf, volumeShareAt, globalDelta, endOfSession, rangeOf, readGlobal, readBounds, reachesEnd, boundsWarnings, newCycle, sessionKey, stampFormats, paginationData, paginationStamps, manualTiming,
     normalizeBook, findDuplicateBook, setStatus, setManualPage, supportChange, changeSupport, deleteBook, deleteCycle, saveCycle,
     partsFromSegments, manualTiming, saveSession,
     elapsed, isPaused, startTimer, pauseTimer, resumeTimer, requestEnd, cancelTimer, closedSegments, finishTimer,

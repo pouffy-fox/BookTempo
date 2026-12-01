@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
   const { E, App, Charts: C } = root.BT;
-  const { esc, num, dur, date, dateLong, dateShort, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, percentInput, pctText, positionText, formatPill, pagesText, estHint, digiText, hasDigital, INSUF } = root.BT.U;
+  const { esc, num, dur, date, dateLong, dateShort, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, percentInput, pctText, positionText, formatPill, pagesText, estHint, digiText, hasDigital, bookLabel, INSUF } = root.BT.U;
   const books = () => Object.values(App.st.books);
   const label = E.STATUS_LABEL;
   const authors = (b) => (b.authors.length ? b.authors.join(', ') : 'Auteur non renseigné');
@@ -32,6 +32,19 @@
       if (n !== null && s.durationMs > 0) parts.push(`${num(E.speed(n, s.durationMs), 1)} ${digital ? 'p. num./h' : 'p./h'}`);
     }
     if (b && format !== E.formatOf(b)) parts.push(`sur ${E.FORMATS[format].toLowerCase()}`);
+    if (b && b.host) {
+      /* Tome : les pages ci-dessus sont les siennes ; la position dans l'intégrale est nommée à part. */
+      const local = s.pageStart != null || s.pageEnd != null || s.pctStart != null || s.pctEnd != null;
+      if (!local && s.g) parts.length = 0;
+      else if (local && b.omnibusId) parts[0] += ' du tome';
+      if (s.g) {
+        const at = (v) => (v == null ? '?' : s.g.unit === 'percent' ? pctText(v) : String(v));
+        parts.push(`intégrale ${s.g.unit === 'percent' ? '' : format === 'digital' ? 'p. num. ' : 'p. '}${at(s.g.start)} → ${at(s.g.end)}`);
+        if (!local) { if (est !== null) parts.push(estText()); const n = format === 'digital' ? E.digitalOf(s, b) : E.pagesOf(s, b); if (n !== null) parts.push(format === 'digital' ? digiText(n) : plural(n, 'page')); }
+      }
+    }
+    if (E.isOmni(b)) parts.push('tome non précisé');
+    if (s.group) parts.push(`répartie sur deux tomes${s.splitEst ? ' (temps estimé au prorata)' : ''}`);
     return parts.join(' · ');
   }
 
@@ -41,7 +54,7 @@
     const part = opts.day && multi ? s.parts.find((x) => x.d === opts.day) : null;
     return `<li><button type="button" class="row session" data-act="edit-session" data-id="${s.id}">
       <span class="grow">
-        ${opts.title && b ? `<strong>${esc(b.title)}</strong>` : `<strong>${esc(opts.day ? timeRange(s) : dateShort(s.date) + ' ' + s.date.slice(0, 4))}</strong>`}
+        ${opts.title && b ? `<strong>${esc(bookLabel(b))}</strong>` : `<strong>${esc(opts.day ? timeRange(s) : dateShort(s.date) + ' ' + s.date.slice(0, 4))}</strong>`}
         <span class="sub">${opts.day && !opts.title ? '' : opts.title && !opts.day ? esc(dateShort(s.date)) + ' · ' + esc(timeRange(s)) : esc(timeRange(s))}${opts.title && opts.day ? '' : ''}</span>
         <span class="sub">${esc(sessionProgress(s))}</span>
         ${multi ? `<span class="flag">À cheval sur minuit${part && part.ms != null ? ` : ${esc(dur(part.ms))} ce jour-là${s.estimated ? ' (estimation au prorata)' : ''}` : s.estimated ? ' : temps réparti au prorata' : ''}${known ? (E.unitOf(s) === 'percent' ? ' · progression non répartie entre les jours' : ' · pages non réparties entre les jours') : ''}</span>` : ''}
@@ -50,12 +63,19 @@
       <span class="side">${esc(dur(s.durationMs, 'Durée inconnue'))}${icon('edit')}</span></button></li>`;
   }
 
+  App.sessionRow = sessionRow;
+
   function timerCard(a) {
     const b = App.st.books[a.bookId];
     const paused = E.isPaused(a), ending = !!a.endRequestedMs, percent = E.unitOf(a) === 'percent';
-    const from = percent ? (a.pctStart == null ? 'Départ inconnu' : 'Départ ' + pctText(a.pctStart)) : `Départ page ${(a.format || E.formatOf(b)) === 'digital' ? 'numérique ' : ''}${a.pageStart}`;
+    const digitalA = (a.format || E.formatOf(b)) === 'digital';
+    let from = percent ? (a.pctStart == null ? 'Départ inconnu' : 'Départ ' + pctText(a.pctStart)) : a.pageStart == null ? 'Départ inconnu' : `Départ page ${!b.omnibusId && digitalA ? 'numérique ' : ''}${a.pageStart}${b.omnibusId ? ' du tome' : ''}`;
+    if (b.host && a.g && a.g.start != null) {
+      const g = `intégrale ${a.g.unit === 'percent' ? pctText(a.g.start) : `${digitalA ? 'p. num.' : 'p.'} ${a.g.start}`}`;
+      from = from === 'Départ inconnu' ? `Départ : ${g}` : `${from} · ${g}`;
+    }
     return `<section class="timer-card ${paused || ending ? 'paused' : ''}">
-      <div class="timer-book">${cover(b, 'sm')}<div><strong>${esc(b.title)}</strong><span class="sub">${from} · commencé à ${E.timeStr(a.segments[0][0])}${E.dateStr(a.segments[0][0]) !== today() ? ' le ' + date(E.dateStr(a.segments[0][0])) : ''}</span></div></div>
+      <div class="timer-book">${cover(b, 'sm')}<div><strong>${esc(b.title)}</strong>${b.omnibusId && App.st.books[b.omnibusId] ? `<span class="sub">${esc(App.st.books[b.omnibusId].title)}</span>` : E.isOmni(b) ? '<span class="sub">Intégrale · tome non précisé</span>' : ''}<span class="sub">${from} · commencé à ${E.timeStr(a.segments[0][0])}${E.dateStr(a.segments[0][0]) !== today() ? ' le ' + date(E.dateStr(a.segments[0][0])) : ''}</span></div></div>
       <p class="timer" data-timer>${root.BT.U.clock(E.elapsed(a))}</p>
       <p class="timer-state">${ending ? `Arrêté, en attente ${percent ? 'du pourcentage atteint' : 'de la page atteinte'}` : paused ? 'En pause' : 'Lecture en cours'}</p>
       <div class="timer-actions">
@@ -83,7 +103,9 @@
     const st = App.st, t = today(), a = E.activeOf(st), s = E.settingsOf(st);
     const pre = App.precomputed();
     const day = E.periodStats(pre, { from: t, to: t }, t);
-    const reading = books().filter((b) => b.status === 'reading').sort((x, y) => y.updatedAt - x.updatedAt);
+    const reading = books().filter((b) => b.status === 'reading' && !E.isOmni(b)).sort((x, y) => y.updatedAt - x.updatedAt);
+    /* Une intégrale n'apparaît elle-même que si aucun de ses tomes n'est en cours. */
+    const omnis = books().filter((b) => E.isOmni(b) && E.omniStatus(st, b) === 'reading' && !reading.some((v) => v.omnibusId === b.id));
     const recent = Object.values(st.sessions).sort(E.bySessionTime).reverse().slice(0, 4);
     const hasData = books().length > 0;
     const changed = Math.max(0, ...books().map((b) => b.updatedAt), ...Object.values(st.sessions).map((x) => x.updatedAt));
@@ -107,11 +129,11 @@
       ${stat('Lecture', dur(day.ms || 0))}
       ${stat('Série', plural(day.streak, 'jour'), day.streak && !pre.days.has(t) ? 'à poursuivre aujourd’hui' : '')}</div></section>`;
     html += `<section><div class="head"><h2>En cours</h2><button class="btn small ghost" data-act="add-menu">${icon('plus')}Ajouter</button></div>`;
-    html += reading.length ? `<ul class="list">${reading.map((b) => {
-      const p = E.progressOf(st, b);
-      return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${esc(positionText(p))}</span><span class="sub">${formatPill(b)}</span></span></a>
+    html += reading.length || omnis.length ? `<ul class="list">${reading.map((b) => {
+      const o = st.books[b.omnibusId], p = o ? E.volumeProgress(st, o, b) : E.progressOf(st, b);
+      return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${o ? `<span class="sub">${esc(App.hostLine(b))}</span>` : ''}${progressBar(p.percent)}<span class="sub">${esc(positionText(p))}</span><span class="sub">${formatPill(b)}</span></span></a>
         ${a ? '' : `<button class="btn round primary" data-act="read-book" data-id="${b.id}" aria-label="Lire ${esc(b.title)}">${icon('play')}</button>`}</li>`;
-    }).join('')}</ul>` : '<p class="muted">Aucun livre en cours. Choisissez-en un dans la bibliothèque.</p>';
+    }).join('')}${omnis.map((o) => App.omniHome(o, !a)).join('')}</ul>` : '<p class="muted">Aucun livre en cours. Choisissez-en un dans la bibliothèque.</p>';
     html += '</section><section><h2>Objectifs</h2>' + goalsBlock() + '</section>';
     if (App.reviewCard) html += App.reviewCard();
     if (recent.length) html += `<section><h2>Dernières sessions</h2><ul class="list">${recent.map((x) => sessionRow(x, { title: true })).join('')}</ul></section>`;
@@ -120,14 +142,26 @@
 
   /* ---------- Bibliothèque ---------- */
   function lastDate(b) { const c = E.currentCycle(App.st, b); return c ? c.endDate || c.startDate || '' : ''; }
+  /* Un ouvrage = un livre ou une intégrale avec ses tomes. */
+  const works = () => books().filter((b) => !(b.omnibusId && App.st.books[b.omnibusId]));
+  const statusOf = (b) => (E.isOmni(b) ? E.omniStatus(App.st, b) : b.status);
   function libraryList() {
     const f = App.ui.lib, q = E.norm(f.q);
-    let list = books().filter((b) => (f.status === 'all' || b.status === f.status) &&
-      (!q || E.norm([b.title, b.authors.join(' '), b.series, b.genres.join(' '), b.isbn].join(' ')).includes(q)) &&
-      (!f.format || E.formatOf(b) === f.format) && (!f.genre || b.genres.includes(f.genre)) && (!f.series || b.series === f.series) && (!f.author || b.authors.includes(f.author)));
+    const text = (b) => !q || E.norm([b.title, b.authors.join(' '), b.series, b.genres.join(' '), b.isbn].join(' ')).includes(q);
+    const match = (b) => (f.status === 'all' || statusOf(b) === f.status) && text(b) &&
+      (!f.format || E.formatOf(b) === f.format) && (!f.genre || b.genres.includes(f.genre)) && (!f.series || b.series === f.series) && (!f.author || b.authors.includes(f.author));
+    /* Une intégrale ressort aussi quand l'un de ses tomes correspond ; seuls ces tomes sont alors listés. */
+    const found = new Map();
+    let list = works().filter((b) => {
+      if (match(b)) return true;
+      if (!E.isOmni(b)) return false;
+      const hit = E.volumesOf(App.st, b.id).filter(match);
+      if (hit.length) found.set(b.id, hit);
+      return !!hit.length;
+    });
     const key = {
       title: (b) => b.title, author: (b) => b.authors[0] || '', genre: (b) => b.genres[0] || '', series: (b) => (b.series ? b.series + ' ' + String(b.volume || '').padStart(5, '0') : ''),
-      added: (b) => b.addedAt, read: lastDate, published: (b) => (b.publishedDate.match(/\d{4}(-\d\d){0,2}/) || [''])[0], progress: (b) => E.progressOf(App.st, b).percent,
+      added: (b) => b.addedAt, read: (b) => (E.isOmni(b) ? [b, ...E.volumesOf(App.st, b.id)].map(lastDate).sort().pop() : lastDate(b)), published: (b) => (b.publishedDate.match(/\d{4}(-\d\d){0,2}/) || [''])[0], progress: (b) => (E.isOmni(b) ? E.omniProgress(App.st, b).pct : E.progressOf(App.st, b).percent),
     }[f.sort];
     const dir = f.dir === 'asc' ? 1 : -1;
     list = list.map((b) => ({ b, k: key(b) })).sort((x, y) => {
@@ -136,17 +170,20 @@
       return (typeof x.k === 'number' ? x.k - y.k : String(x.k).localeCompare(String(y.k), 'fr', { numeric: true })) * dir || x.b.title.localeCompare(y.b.title, 'fr');
     });
     if (!list.length) return `<p class="muted">${books().length ? 'Aucun livre ne correspond.' : 'Votre bibliothèque est vide.'}</p>`;
-    return `<p class="count">${plural(list.length, 'livre')}</p><ul class="list">${list.map(({ b }) => {
+    const omni = list.filter((x) => E.isOmni(x.b)).length, single = list.length - omni;
+    const count = [single || !omni ? plural(single, 'livre') : '', omni ? plural(omni, 'intégrale') : ''].filter(Boolean).join(' · ');
+    return `<p class="count">${count}</p><ul class="list">${list.map(({ b }) => {
+      if (E.isOmni(b)) return App.omniCard(b, found.get(b.id), found.has(b.id));
       const p = E.progressOf(App.st, b);
       return `<li class="card-row"><a class="row" href="#livre-${b.id}">${cover(b)}<span class="grow"><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${seriesText(b) ? `<span class="sub">${esc(seriesText(b))}</span>` : ''}
         <span class="sub"><span class="pill ${b.status}">${label[b.status]}</span> ${formatPill(b)} ${b.rating ? '★'.repeat(b.rating) : ''}</span>${b.status !== 'to_read' && p.percent != null ? progressBar(p.percent) : ''}${b.status !== 'to_read' && p.format === 'digital' && p.percent != null ? `<span class="sub">${esc(positionText(p))}</span>` : ''}</span></a></li>`;
     }).join('')}</ul>`;
   }
   App.views.bibliotheque = () => {
-    const f = App.ui.lib, all = books();
+    const f = App.ui.lib, all = books(), shelf = works();
     const uniq = (get) => [...new Set(all.flatMap(get).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
     const sel = (name, text, values) => `<label class="field"><span>${text}</span><select data-change="lib-filter" data-key="${name}" id="lib-${name}">${options([['', 'Tous'], ...values.map((v) => [v, v])], f[name])}</select></label>`;
-    const chips = [['all', `Tous ${all.length}`], ...E.STATUS.map((s) => [s, `${{ to_read: 'À lire', reading: 'En cours', finished: 'Terminés', paused: 'En pause', abandoned: 'Abandonnés' }[s]} ${all.filter((b) => b.status === s).length}`])];
+    const chips = [['all', `Tous ${shelf.length}`], ...E.STATUS.map((s) => [s, `${{ to_read: 'À lire', reading: 'En cours', finished: 'Terminés', paused: 'En pause', abandoned: 'Abandonnés' }[s]} ${shelf.filter((b) => statusOf(b) === s).length}`])];
     const nf = [f.format, f.genre, f.series, f.author].filter(Boolean).length;
     const formats = `<label class="field"><span>Format</span><select data-change="lib-filter" data-key="format" id="lib-format">${options([['', 'Tous'], ...Object.entries(E.FORMATS)], f.format || '')}</select></label>`;
     return { title: 'Bibliothèque', html: `
@@ -173,13 +210,16 @@
 
   function bookOverview(b) {
     const p = E.progressOf(App.st, b);
-    const rows = [['Genre', b.genres.join(', ')], ['Éditeur', b.publisher], ['Publication', E.isDate(b.publishedDate) ? date(b.publishedDate) : b.publishedDate], ['Saga', seriesText(b)], ['ISBN', b.isbn], ['Format', E.FORMATS[E.formatOf(b)]], ...(E.formatOf(b) === 'digital' ? [['Suivi', E.usesPercent(b) ? 'En pourcentage' : 'En pages numériques'], ['Pages édition papier', b.pages], ['Pages édition numérique', b.digitalPages]] : [['Pages', b.pages], ...(b.digitalPages ? [['Pages édition numérique', b.digitalPages]] : [])]), ['Ajouté le', date(E.dateStr(b.addedAt))]];
+    const volume = !!b.omnibusId;
+    const rows = [['Genre', b.genres.join(', ')], ['Éditeur', b.publisher], ['Publication', E.isDate(b.publishedDate) ? date(b.publishedDate) : b.publishedDate], ['Saga', seriesText(b)], ['ISBN', b.isbn], ['Format', E.FORMATS[E.formatOf(b)]], ...(E.formatOf(b) === 'digital' ? [['Suivi', E.usesPercent(b) ? 'En pourcentage' : 'En pages numériques'], ['Pages édition papier', b.pages], ['Pages édition numérique', b.digitalPages]] : [['Pages', b.pages], ...(b.digitalPages ? [['Pages édition numérique', b.digitalPages]] : [])]), ...(volume ? App.volumeRows(b) : []), ['Ajouté le', date(E.dateStr(b.addedAt))]];
+    if (volume) rows.splice(rows.findIndex((r) => r[0] === 'Suivi'), rows.some((r) => r[0] === 'Suivi') ? 1 : 0);
     return `<section><h2>Mon avis</h2><div class="stars" role="group" aria-label="Note sur 5">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-act="rate" data-id="${b.id}" data-v="${n}" aria-label="${n} sur 5" aria-pressed="${b.rating >= n}">★</button>`).join('')}<span class="sub">${b.rating ? b.rating + ' / 5' : 'Pas encore noté'}</span></div>
       <textarea id="review" rows="5" data-input="review" data-id="${b.id}" placeholder="Ce que vous avez pensé de ce livre" aria-label="Avis personnel">${esc(b.review)}</textarea><small class="muted">Enregistré automatiquement.</small></section>
       ${b.summary ? `<section><h2>Résumé</h2><p class="summary">${esc(b.summary)}</p></section>` : ''}
       <section><h2>Informations</h2><dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v ? esc(v) : '<span class="muted">Non renseigné</span>'}</dd></div>`).join('')}</dl>
       <div class="actions"><button class="btn ghost" data-act="edit-book" data-id="${b.id}">${icon('edit')}Modifier la fiche</button><button class="btn ghost danger-text" data-act="delete-book" data-id="${b.id}">Supprimer le livre</button></div></section>
-      ${E.formatOf(b) === 'paper' ? (p.total ? '' : '<p class="note warn">Indiquez le nombre de pages pour suivre la progression et estimer le temps restant.</p>')
+      ${volume ? (p.total ? '' : '<p class="note">La dernière page de ce tome est inconnue : sa progression reste inconnue tant que vous ne la saisissez pas. Le reste du suivi fonctionne.</p>')
+      : E.formatOf(b) === 'paper' ? (p.total ? '' : '<p class="note warn">Indiquez le nombre de pages pour suivre la progression et estimer le temps restant.</p>')
       : !E.usesPercent(b) && !b.digitalPages ? '<p class="note warn">Indiquez le nombre de pages de l’édition numérique pour obtenir le pourcentage et le temps restant.</p>'
         : !b.pages ? '<p class="note">Ajoutez le nombre de pages de l’édition papier pour voir des équivalents en pages papier. Le reste du suivi fonctionne sans lui.</p>' : ''}`;
   }
@@ -287,15 +327,18 @@
   App.views.livre = (id) => {
     const b = App.st.books[id];
     if (!b) return { title: 'Livre', html: '<p class="muted">Ce livre n’existe plus.</p><a class="btn primary" href="#bibliotheque">Retour à la bibliothèque</a>' };
-    const p = E.progressOf(App.st, b), a = E.activeOf(App.st), tab = App.ui.bookTab;
-    return { title: 'Fiche du livre', html: `
+    if (E.isOmni(b)) return App.omniView(b);
+    const a = E.activeOf(App.st), tab = App.ui.bookTab, host = App.st.books[b.omnibusId];
+    const p = host ? E.volumeProgress(App.st, host, b) : E.progressOf(App.st, b);
+    return { title: host ? 'Fiche du tome' : 'Fiche du livre', html: `
       <div class="book-head">${cover(b, 'lg')}<div><h2>${esc(b.title)}</h2><p>${esc(authors(b))}</p>${seriesText(b) ? `<p class="sub">${esc(seriesText(b))}</p>` : ''}<p>${formatPill(b)}</p>
         <label class="status-select"><span class="sr">Statut</span><select id="book-status" data-change="book-status" data-id="${b.id}">${options(E.STATUS.map((s) => [s, label[s]]), b.status)}</select></label></div></div>
-      ${progressBar(p.percent)}<p class="sub">${esc(p.unit === 'pages' && !p.total && !(p.page > 0) ? 'Nombre de pages inconnu' : positionText(p))}${E.cyclesOf(App.st, b.id).length > 1 ? ` · ${E.cyclesOf(App.st, b.id).length} lectures` : ''}</p>
+      ${host ? App.volumeBanner(b) : ''}
+      ${progressBar(p.percent)}<p class="sub">${esc(!host && p.unit === 'pages' && !p.total && !(p.page > 0) ? 'Nombre de pages inconnu' : positionText(p))}${E.cyclesOf(App.st, b.id).length > 1 ? ` · ${E.cyclesOf(App.st, b.id).length} lectures` : ''}</p>
       <div class="actions">
         ${a ? (a.bookId === b.id ? '<a class="btn primary" href="#lecture">Voir la session en cours</a>' : '<a class="btn ghost" href="#lecture">Une autre session est en cours</a>')
       : `<button class="btn primary" data-act="read-book" data-id="${b.id}">${icon('play')}${b.status === 'finished' ? 'Relire' : 'Lancer une session'}</button>`}
-        ${E.currentCycle(App.st, b) && b.status !== 'finished' ? `<button class="btn ghost" data-act="set-page" data-id="${b.id}">${E.usesPercent(b) ? 'Corriger ma position' : 'Corriger la page actuelle'}</button>` : ''}
+        ${E.currentCycle(App.st, b) && b.status !== 'finished' ? `<button class="btn ghost" data-act="set-page" data-id="${b.id}">${host || E.usesPercent(b) ? 'Corriger ma position' : 'Corriger la page actuelle'}</button>` : ''}
       </div>
       ${segmented('book-tab', [['apercu', 'Aperçu'], ['stats', 'Statistiques'], ['historique', 'Historique']], tab, 'Rubrique')}
       ${tab === 'stats' ? bookStatsView(b) : tab === 'historique' ? bookHistory(b) : bookOverview(b)}` };
@@ -329,24 +372,38 @@
       return { title: 'Lecture', html: timerCard(a) + `<p class="muted center">Le temps est calculé à partir d’horodatages enregistrés : vous pouvez verrouiller l’écran ou fermer l’application.${done ? ` ${plural(done, 'session')} déjà aujourd’hui.` : ''}</p>` + links };
     }
     const order = { reading: 0, paused: 1, to_read: 2, abandoned: 3, finished: 4 };
-    const list = books().sort((x, y) => order[x.status] - order[y.status] || y.updatedAt - x.updatedAt);
+    const list = works().sort((x, y) => order[statusOf(x)] - order[statusOf(y)] || y.updatedAt - x.updatedAt);
     if (!list.length) return { title: 'Lecture', html: `<section class="empty"><h2>Aucun livre à lire</h2><p>Ajoutez un livre pour lancer le chronomètre.</p><button class="btn primary big" data-act="add-menu">${icon('plus')}Ajouter un livre</button></section>` };
-    const b = App.st.books[App.ui.readBook] || list[0];
+    let b = App.st.books[App.ui.readBook];
+    if (!b) { b = list[0]; const current = E.isOmni(b) && E.omniProgress(App.st, b).current; if (current) b = current; }
     App.ui.readBook = b.id;
-    const p = E.progressOf(App.st, b);
+    const host = App.st.books[b.omnibusId];
+    const p = host ? E.volumeProgress(App.st, host, b) : E.progressOf(App.st, b);
+    /* Les tomes sont proposés sous le nom de leur intégrale. */
+    const group = (name, items) => `<optgroup label="${esc(name)}">${options(items, b.id)}</optgroup>`;
+    const picker = E.STATUS.slice().sort((x, y) => order[x] - order[y]).map((s) => {
+      const g = list.filter((x) => statusOf(x) === s);
+      if (!g.length) return '';
+      const plain = g.filter((x) => !E.isOmni(x));
+      return (plain.length ? group(label[s], plain.map((x) => [x.id, x.title])) : '')
+        + g.filter(E.isOmni).map((o) => group(`${o.title} · ${label[s].toLowerCase()}`, [...E.volumesOf(App.st, o.id).map((v) => [v.id, `${v.title}${E.doneInRound(App.st, o, v) ? ' ✓' : ''}`]), [o.id, 'Intégrale, tome non précisé']])).join('');
+    }).join('');
     const percent = p.unit === 'percent', digital = p.format === 'digital', cycle = E.currentCycle(App.st, b);
     /* Dernière position connue ; vide si elle ne peut pas être déterminée */
-    const known = b.status === 'finished' || !cycle ? { page: 0, pct: 0 } : E.position(App.st, b, cycle);
+    const known = statusOf(b) === 'finished' || !cycle ? { page: 0, pct: 0 } : E.position(App.st, b, cycle);
     const startPage = known.page == null ? '' : Math.round(known.page);
     const typed = App.ui.readPage && App.ui.readPage.id === b.id ? App.ui.readPage.value : undefined;
-    const shown = b.status === 'finished' ? 'Terminé : une nouvelle session ouvrira une relecture.' : positionText(b.status === 'to_read' && !percent ? { ...p, page: 0, percent: 0, eq: p.eq && { ...p.eq, page: 0 } } : p);
+    const shown = b.status === 'finished' ? 'Terminé : une nouvelle session ouvrira une relecture.' : positionText(!host && b.status === 'to_read' && !percent ? { ...p, page: 0, percent: 0, eq: p.eq && { ...p.eq, page: 0 } } : p);
     return { title: 'Lecture', html: `<section class="starter">
-      <label class="field"><span>Livre</span><select id="read-book" data-change="read-pick">${E.STATUS.slice().sort((x, y) => order[x] - order[y]).map((s) => { const g = list.filter((x) => x.status === s); return g.length ? `<optgroup label="${label[s]}">${options(g.map((x) => [x.id, x.title]), b.id)}</optgroup>` : ''; }).join('')}</select></label>
-      <div class="timer-book">${cover(b, 'lg')}<div><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${progressBar(p.percent)}<span class="sub">${esc(shown)}</span><span class="sub">${formatPill(b)}</span></div></div>
-      <label class="field"><span>${percent ? 'Position de départ (%)' : digital ? 'Page numérique de départ' : 'Page de départ'}</span>${percent
+      <label class="field"><span>Livre</span><select id="read-book" data-change="read-pick">${picker}</select></label>
+      <div class="timer-book">${cover(b, 'lg')}<div><strong>${esc(b.title)}</strong><span class="sub">${esc(authors(b))}</span>${host ? `<span class="sub">${esc(App.hostLine(b))}</span>` : ''}${progressBar(p.percent)}<span class="sub">${esc(shown)}</span><span class="sub">${formatPill(b)}</span></div></div>
+      ${host ? App.omni.starter(b) + '</section>' + links : startField() + '</section>' + links}` };
+    function startField() {
+      return `<label class="field"><span>${percent ? 'Position de départ (%)' : digital ? 'Page numérique de départ' : 'Page de départ'}</span>${percent
         ? percentInput('readPage', known.pct, { id: 'read-page-' + b.id, raw: typed, ref: b.pages, attrs: `data-input="read-page" data-id="${b.id}"` })
         : `<input type="number" inputmode="numeric" min="0" ${p.total ? `max="${p.total}"` : ''} id="read-page-${b.id}" data-input="read-page" data-id="${b.id}" value="${esc(typed === undefined ? startPage : typed)}">`}</label>
-      <button class="btn primary big wide" data-act="start" data-id="${b.id}">${icon('play')}Démarrer le chronomètre</button></section>` + links };
+      <button class="btn primary big wide" data-act="start" data-id="${b.id}">${icon('play')}Démarrer le chronomètre</button>`;
+    }
   };
   App.inputs['read-page'] = (el) => { App.ui.readPage = { id: el.dataset.id, value: el.value }; };
   App.changes['read-pick'] = (el) => { App.ui.readBook = el.value; App.render(); };
@@ -380,9 +437,9 @@
       const digi = x.digiKnown || x.crossDigi > 0;
       html += `<div class="stats">${stat(hasDigital() ? 'Pages papier' : 'Pages lues', x.pagesKnown ? (x.est > 0 ? '≈ ' : '') + num(x.pages) : 'Inconnu', [x.pagesKnown ? estHint(x.pages, x.est) : '', x.noRef ? 'lectures numériques sans équivalent papier non comptées' : '', x.crossPages ? `+ ${num(x.crossPages)} p. de sessions à cheval sur minuit, non réparties` : ''].filter(Boolean).join(' · '))}${digi ? stat('Pages numériques', x.digiKnown ? num(x.digi) : 'Inconnu', x.crossDigi ? `+ ${num(x.crossDigi)} à cheval sur minuit, non réparties` : '') : ''}${stat('Temps de lecture', x.ms || x.sessions.some((s) => s.durationMs != null) ? dur(x.ms) : 'Inconnu')}
         ${stat('Sessions', String(x.count))}${stat('Vitesse moyenne', x.digiMs && !x.speedMs ? num(E.speed(x.digiPages, x.digiMs), 1) + ' p. num./h' : (x.est > 0 && x.speedMs ? '≈ ' : '') + speedText(E.speed(x.speedPages, x.speedMs)), x.digiMs && x.speedMs ? `numérique : ${num(E.speed(x.digiPages, x.digiMs), 1)} p. num./h` : '')}</div>
-        <p><strong>Livres lus :</strong> ${[...x.books].map((id) => `<a href="#livre-${id}">${esc(App.st.books[id].title)}</a>`).join(', ')}</p>
+        <p><strong>Livres lus :</strong> ${[...x.books].map((id) => `<a href="#livre-${id}">${esc(bookLabel(App.st.books[id]))}</a>`).join(', ')}</p>
         <ul class="list">${x.sessions.map((s) => sessionRow(s, { title: true, day: d })).join('')}
-        ${x.hist.map((h) => `<li><button type="button" class="row session" data-act="edit-cycle" data-id="${h.cycle.id}"><span class="grow"><strong>${esc(App.st.books[h.cycle.bookId].title)}</strong><span class="sub">Ancienne lecture sur un seul jour : ${[h.digi != null ? digiText(h.digi) : '', h.pages != null ? pagesText(h.pages, h.est) : ''].filter(Boolean).join(' · ') || (h.pct != null ? pctText(h.pct) : 'progression inconnue')}</span></span><span class="side">${esc(dur(h.ms, 'Durée inconnue'))}${icon('edit')}</span></button></li>`).join('')}</ul>`;
+        ${x.hist.map((h) => `<li><button type="button" class="row session" data-act="edit-cycle" data-id="${h.cycle.id}"><span class="grow"><strong>${esc(bookLabel(App.st.books[h.cycle.bookId]))}</strong><span class="sub">Ancienne lecture sur un seul jour : ${[h.digi != null ? digiText(h.digi) : '', h.pages != null ? pagesText(h.pages, h.est) : ''].filter(Boolean).join(' · ') || (h.pct != null ? pctText(h.pct) : 'progression inconnue')}</span></span><span class="side">${esc(dur(h.ms, 'Durée inconnue'))}${icon('edit')}</span></button></li>`).join('')}</ul>`;
     }
     html += d <= today() ? `<button class="btn primary" data-act="add-session" data-date="${d}">${icon('plus')}Ajouter une session ce jour</button>` : '<p class="muted">Jour à venir.</p>';
     return html + '</section>';
@@ -444,7 +501,7 @@
     if (s.finishedUnknownDate) notes.push(`${plural(s.finishedUnknownDate, 'livre terminé', 'livres terminés')} sans date de fin${u.period === 'all' ? ' : comptés dans le total, pas dans la moyenne mensuelle' : ' : visibles uniquement dans « Tout »'}.`);
     if (s.estimated) notes.push('Certaines sessions saisies à la main traversent minuit avec des pauses inconnues : leur temps est réparti au prorata.');
     const record = (r, f) => (r ? f(r.value) : INSUF);
-    const bookCard = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span>${r ? `<a class="v small" href="#livre-${r.book.id}">${esc(r.book.title)}</a><span class="h">${esc(f(r.value))}</span>` : `<span class="v">${INSUF}</span>`}</div>`;
+    const bookCard = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span>${r ? `<a class="v small" href="#livre-${r.book.id}">${esc(bookLabel(r.book))}</a><span class="h">${esc(f(r.value))}</span>` : `<span class="v">${INSUF}</span>`}</div>`;
     const wd = ['lun', 'mar', 'mer', 'jeu', 'ven', 'sam', 'dim'], wdl = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
     const topDay = s.weekdays.reduce((m, x, i) => (x.ms > (m < 0 ? 0 : s.weekdays[m].ms) ? i : m), -1);
     const topHour = s.hours.reduce((m, x, i) => (x > (m < 0 ? 0 : s.hours[m]) ? i : m), -1);
@@ -458,7 +515,7 @@
     const last = cmp[cmp.length - 1], prev = cmp[cmp.length - 2];
     const delta = prev ? metric[1](last) - metric[1](prev) : 0;
     const series = E.speedSeries(pre, range, t);
-    const session = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span><span class="v">${r ? (r.est ? '≈ ' : '') + esc(f(r.value)) : INSUF}</span>${r ? `<span class="h">${esc(date(r.d))} · ${esc(App.st.books[r.bookId].title)}</span>` : ''}</div>`;
+    const session = (title, r, f) => `<div class="stat${r ? '' : ' na'}"><span class="k">${title}</span><span class="v">${r ? (r.est ? '≈ ' : '') + esc(f(r.value)) : INSUF}</span>${r ? `<span class="h">${esc(date(r.d))} · ${esc(bookLabel(App.st.books[r.bookId]))}</span>` : ''}</div>`;
     const parts = s.dayParts.filter((x) => x.share !== null);
     return { title: 'Statistiques', html: head + `
       <a class="row review-link" href="#bilan"><span class="grow"><strong>Mon bilan de l’année</strong><span class="sub">Livres terminés, temps forts et mois par mois</span></span>${icon('next')}</a>

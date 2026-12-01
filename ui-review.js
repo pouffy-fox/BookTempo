@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
   const { E, App, Charts: C } = root.BT;
-  const { esc, num, dur, date, dateLong, monthName, today, plural, icon, cover, stat, estHint, digiText, hasDigital, INSUF } = root.BT.U;
+  const { esc, num, dur, date, dateLong, monthName, today, plural, icon, cover, stat, estHint, digiText, hasDigital, INSUF, bookLabel } = root.BT.U;
   const WEEKDAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
   const stars = (n) => (n ? `<span class="rating" role="img" aria-label="${n} sur 5">${'★'.repeat(n)}${'☆'.repeat(5 - n)}</span>` : '');
   const shelf = (items) => `<ul class="shelf-grid">${items.map(({ book, format }) => `<li><a href="#livre-${book.id}">${cover(book)}<span class="title">${esc(book.title)}</span>${format === 'digital' ? '<span class="pill format">Numérique</span>' : ''}${stars(book.rating)}</a></li>`).join('')}</ul>`;
@@ -25,7 +25,7 @@
 
   function highlights(r) {
     const s = r.stats;
-    const title = (id) => App.st.books[id].title;
+    const title = (id) => bookLabel(App.st.books[id]);
     const day = best(s.weekdays.map((x) => x.ms)), hour = best(s.hours);
     const named = (list, unknown) => list.find((g) => g.name !== unknown) || null;
     const author = named(s.authors, 'Auteur non renseigné'), genre = named(s.genres, 'Genre non renseigné');

@@ -119,6 +119,12 @@ summary { cursor: pointer; min-height: 40px; display: list-item; padding-top: 8p
 .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .grow strong { font-family: var(--display); line-height: 1.25; }
 .card-row { display: flex; align-items: center; gap: 8px; } .card-row .row { flex: 1; }
+/* Intégrales : tomes repliables, ordre et lancement d'une session */
+.omni-card { display: flex; flex-direction: column; }
+.tomes { padding-left: 16px; } .tomes .list { padding-top: 4px; }
+.order { display: flex; flex-direction: column; gap: 6px; flex: none; } .order .btn:disabled { opacity: .35; }
+.omni-start { display: flex; flex-direction: column; gap: 12px; }
+.menu-list .check { align-items: flex-start; } .menu-list .check span { min-width: 0; }
 .side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; font-variant-numeric: tabular-nums; font-weight: 600; font-size: .92rem; text-align: right; max-width: 38%; }
 .side .ico { width: 18px; height: 18px; color: var(--muted); }
 .flag { display: block; font-size: .82rem; background: var(--warn-bg); border-radius: 6px; padding: 3px 8px; }

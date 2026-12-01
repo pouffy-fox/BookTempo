@@ -250,6 +250,12 @@
   }
   /* Position affichée d'un livre, à partir de E.progressOf */
   function positionText(p) {
+    if (p.localLast !== undefined) {
+      /* Tome d'une intégrale : sa page dans sa propre numérotation, puis la part du tome si elle est connue. */
+      const page = p.local == null ? '' : `Page ${p.local}${p.localLast ? ' sur ' + p.localLast : ''} du tome`;
+      const share = p.percent == null ? '' : `${pctText(p.percent)} du tome`;
+      return [page, share].filter(Boolean).join(' · ') || 'Progression du tome inconnue';
+    }
     if (p.unit === 'percent') return p.percent == null ? 'Position inconnue' : `${pctText(p.percent)}${p.total && p.page != null ? ` · ≈ page papier ${Math.round(p.page)} sur ${p.total}` : ''}`;
     if (p.format === 'digital') {
       const share = p.percent == null ? '' : pctText(p.percent);
@@ -260,6 +266,11 @@
     if (p.total) return p.page == null ? `Position inconnue sur ${p.total} pages` : `Page ${Math.round(p.page)} sur ${p.total} · ${Math.floor(p.percent)} %`;
     return p.page == null ? 'Position inconnue' : `Page ${p.page} · nombre de pages inconnu`;
   }
+  /* Nom complet : un tome est précédé de son intégrale. */
+  const bookLabel = (b) => {
+    const o = b.omnibusId && root.BT.App.st.books[b.omnibusId];
+    return o ? `${o.title} › ${b.title}` : E.isOmni(b) ? `${b.title} (intégrale)` : b.title;
+  };
   const formatPill = (b) => `<span class="pill format">${E.FORMATS[E.formatOf(b)]}</span>`;
   /* « 120 pages », précédé de ≈ quand des équivalents estimés sont comptés */
   const pagesText = (v, est) => (est > 0 ? '≈ ' : '') + plural(v, 'page');
@@ -396,5 +407,5 @@
     if (App.ready) App.ready();
   };
 
-  Object.assign(root.BT, { U: { esc, num, dur, clock, date, dateLong, dateShort, dateObj, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText, formatPill, pagesText, estHint, digiText, hasDigital, INSUF } });
+  Object.assign(root.BT, { U: { esc, num, dur, clock, date, dateLong, dateShort, dateObj, monthName, today, plural, icon, cover, progressBar, stat, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText, formatPill, pagesText, estHint, digiText, hasDigital, bookLabel, INSUF } });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

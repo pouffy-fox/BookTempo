@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
   const { E, App, Books } = root.BT;
-  const { esc, num, dur, date, today, plural, icon, cover, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText } = root.BT.U;
+  const { esc, num, dur, date, today, plural, icon, cover, options, segmented, field, dateInput, timeInput, numInput, durationInput, readDuration, normalizeTime, percentInput, pctText, pctField, positionText, bookLabel } = root.BT.U;
   const ART = App.ENV === 'artifact';
   const books = () => Object.values(App.st.books).sort((a, b) => a.title.localeCompare(b.title, 'fr'));
   const errorBox = '<div class="form-error" role="alert" hidden></div>';
@@ -13,7 +13,9 @@
     const total = E.totalFor(book, format, own), name = (l) => (format === 'digital' ? l.replace('Page', 'Page numérique') : l);
     return `${field(name(labels[0]), numInput('pageStart', start))}${field(name(labels[1]), numInput('pageEnd', end, total ? 'sur ' + total : ''))}`;
   }
-  const bookSelect = (selected) => field('Livre', `<select name="bookId" id="f-bookId">${options(books().map((b) => [b.id, b.title]), selected)}</select>`);
+  /* Les tomes sont regroupés sous le nom de leur intégrale, dans leur ordre. */
+  const sortKey = (b) => { const o = App.st.books[b.omnibusId]; return o ? `${o.title} ${String(b.order || 0).padStart(5, '0')}` : b.title; };
+  const bookSelect = (selected, keep) => field('Livre', `<select name="bookId" id="f-bookId">${options(books().filter((b) => !keep || keep(b) || b.id === selected).sort((a, b) => sortKey(a).localeCompare(sortKey(b), 'fr', { numeric: true })).map((b) => [b.id, bookLabel(b)]), selected)}</select>`);
 
   async function confirmWarnings(warnings) {
     return !warnings.length || App.confirm(warnings.join('\n\n'), { title: 'À vérifier', ok: 'Enregistrer quand même', no: 'Corriger' });
@@ -21,6 +23,11 @@
   async function proposeFinish(bookId, endDate) {
     const b = App.st.books[bookId];
     if (!b || b.status === 'finished') return;
+    if (b.omnibusId) return App.openFinishVolume(bookId, { endDate });
+    if (E.isOmni(b) && E.volumesOf(App.st, b.id).length) {
+      if (E.omniStatus(App.st, b) !== 'finished' && await App.confirm(`Vous avez atteint la fin de « ${b.title} ». Marquer les tomes restants comme lus ?`, { title: 'Fin de l’intégrale', ok: 'Choisir les tomes', no: 'Pas maintenant' })) App.actions['mark-read']({ dataset: { id: bookId } });
+      return;
+    }
     const percent = E.usesPercent(b);
     if (await App.confirm(`Vous avez atteint ${percent ? '100 %' : 'la dernière page'} de « ${b.title} ». Marquer ce livre comme terminé ?`, { title: percent ? 'Fin du livre' : 'Dernière page', ok: 'Marquer terminé', no: 'Pas maintenant' })) {
       await App.run(E.setStatus(App.st, bookId, 'finished', { endDate }), 'Livre terminé.');
@@ -30,13 +37,17 @@
   /* ---------- Chronomètre ---------- */
   async function start(bookId, pageStart) {
     const b = App.st.books[bookId];
+    if (E.isOmni(b) && E.omniStatus(App.st, b) === 'finished') return App.toast('Intégrale terminée : touchez « Relire l’intégrale » sur sa fiche.', true);
     if (b.status === 'finished' && !(await App.confirm(`« ${b.title} » est terminé. Commencer une relecture ? Les lectures précédentes sont conservées.`, { ok: 'Relire' }))) return;
     const r = E.startTimer(App.st, bookId, pageStart);
     if (await App.run(r)) { App.ui.readPage = null; App.go('lecture'); }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   }
   App.actions.start = (el) => start(el.dataset.id, document.getElementById('read-page-' + el.dataset.id).value);
-  App.actions['read-book'] = (el) => { App.ui.readBook = el.dataset.id; App.go('lecture'); };
+  App.actions['read-book'] = (el) => {
+    const b = App.st.books[el.dataset.id], current = E.isOmni(b) && E.omniProgress(App.st, b).current;
+    App.ui.readBook = current ? current.id : b.id; App.go('lecture');
+  };
   App.actions.pause = () => App.commit(E.pauseTimer(App.st));
   App.actions.resume = () => App.commit(E.resumeTimer(App.st));
   App.actions.unfinish = () => App.commit(E.requestEnd(App.st, false));
@@ -55,6 +66,7 @@
     try { if (!a.endRequestedMs) { await App.commit(E.requestEnd(App.st, true)); a = E.activeOf(App.st); } } finally { finishOpening = false; }
     if (!a) return;
     const b = App.st.books[a.bookId], requested = a.endRequestedMs, shown = localDateTime(requested);
+    if (b.omnibusId) return finishVolumeSheet(a, b, requested, shown);
     const unit = E.unitOf(a), percent = unit === 'percent', endName = percent ? 'pctEnd' : 'pageEnd';
     let saved = false;
     App.sheet('Terminer la session', `<form novalidate>
@@ -86,11 +98,66 @@
     };
   };
 
+  /* Fin d'une session chronométrée sur un tome : mêmes règles, saisie au choix. */
+  function finishVolumeSheet(a, b, requested, shown) {
+    const O = App.omni, format = a.format || E.formatOf(b), list = O.modes(format).map((m) => m[0]);
+    const values = { ls: a.pageStart ?? '', vs: a.pctStart ?? '', ...(a.g ? (a.g.unit === 'percent' ? { gs: a.g.start ?? '' } : { gps: a.g.start ?? '' }) : {}) };
+    const local = a.pageStart != null;
+    const derived = a.g ? (a.g.unit === 'percent' ? (local ? 'l%' : 'g%') : local ? 'l' : 'gp') : local ? 'l' : a.pctStart != null ? 'v%' : null;
+    const chosen = App.ui.omniMode && App.ui.omniMode[b.omnibusId];
+    let mode = [chosen, derived].find((m) => list.includes(m)) || O.defaultMode(b, format);
+    const others = E.volumesOf(App.st, b.omnibusId).length > 1;
+    let saved = false;
+    App.sheet('Terminer la session', `<form novalidate>
+      <p class="finish-time"><span data-finish-duration>${esc(dur(E.elapsed(a)))}</span><small>de lecture réelle, pauses exclues</small></p><p class="sub">${esc(bookLabel(b))}</p>
+      ${O.modeSelect(mode, format)}<div id="page-fields">${O.fields(b, mode, values, true, format)}</div>
+      ${others ? O.crossCheck : ''}
+      <small class="muted">Laissez la position atteinte vide si vous ne la connaissez pas.</small>
+      <details><summary>Vous aviez oublié d’arrêter le chronomètre ?</summary>${field('Heure réelle de fin', `<input type="datetime-local" name="end" id="f-end" value="${shown}" min="${localDateTime(a.segments[0][0])}" max="${shown}">`, 'Le temps après cette heure sera retiré.')}</details>
+      ${field('Note (facultatif)', '<textarea name="note" rows="2"></textarea>')}${submit('Enregistrer la session')}
+      <button type="button" class="btn link" data-back>Revenir à la session</button></form>`, {
+      onSubmit: async (d, sheet) => {
+        const input = { ...O.toInput(d.vmode, d), note: d.note };
+        if (d.end && d.end !== shown) input.endMs = new Date(d.end).getTime();
+        const r = E.finishTimer(App.st, input);
+        if (r.errors.length) return sheet.error(r.errors);
+        if (!d.cross && !O.hasEnd(d) && !(await App.confirm('Enregistrer la session sans la position atteinte ? La progression de cette session restera inconnue.', { ok: 'Enregistrer ainsi', no: 'Saisir la position' }))) return;
+        if (!(await confirmWarnings(r.warnings || []))) return;
+        O.remember(b, d.vmode);
+        App.ui.omniStart = null;
+        if (d.cross) {
+          saved = true; sheet.close();
+          App.openSplit(r.ops, r.session.id, { mode: d.vmode, values: { ls: d.ls, vs: d.vs, gs: d.gs, gps: d.gps } });
+          return;
+        }
+        saved = true;
+        const ok = await App.commit(r.ops);
+        sheet.close();
+        if (ok) App.toast(`Session enregistrée : ${dur(r.session.durationMs)}.`);
+        if (r.reachedEnd) await proposeFinish(r.session.bookId, r.session.endDate);
+      },
+      onClose: () => { if (!saved && E.activeOf(App.st) && E.activeOf(App.st).id === a.id) App.commit(E.requestEnd(App.st, false)); },
+    });
+    const s = [...document.querySelectorAll('dialog[open]')].pop(), q = (x) => s.querySelector(x);
+    const redraw = () => {
+      for (const x of s.querySelectorAll('#page-fields input[name]')) values[x.name] = x.value;
+      mode = q('#f-vmode').value;
+      q('#page-fields').innerHTML = O.fields(b, mode, values, !(q('#f-cross') && q('#f-cross').checked), format);
+    };
+    q('#f-vmode').onchange = redraw;
+    if (q('#f-cross')) q('#f-cross').onchange = redraw;
+    q('[data-back]').onclick = () => s.close();
+    q('#f-end').onchange = (ev) => {
+      const end = ev.target.value && ev.target.value !== shown ? new Date(ev.target.value).getTime() : requested;
+      q('[data-finish-duration]').textContent = dur(E.closedSegments(a, end).reduce((t, [x, y]) => t + y - x, 0));
+    };
+  }
+
   /* ---------- Session passée / modification ---------- */
   App.openSession = function ({ id, bookId, date: day }) {
     if (!books().length) { App.toast('Ajoutez d’abord un livre.', true); return App.actions['add-menu'](); }
     const prev = id ? App.st.sessions[id] : null;
-    const first = prev ? prev.bookId : bookId || (E.activeOf(App.st) || {}).bookId || (books().find((b) => b.status === 'reading') || books()[0]).id;
+    const first = prev ? prev.bookId : bookId || (E.activeOf(App.st) || {}).bookId || (books().find((b) => b.status === 'reading' && !E.isOmni(b)) || books().find((b) => !E.isOmni(b)) || books()[0]).id;
     const MODES = [['paper:pages', 'Papier · en pages'], ['digital:percent', 'Numérique · en pourcentage'], ['digital:pages', 'Numérique · en pages numériques']];
     const modeOfBook = (b) => `${E.formatOf(b)}:${E.trackingOf(b)}`;
     /* Position actuelle du livre, exprimée dans le support et l'unité demandés */
@@ -107,6 +174,13 @@
       return field('Lecture concernée', `<select name="cycleId" id="f-cycleId">${options(cs.map((c, i) => [c.id, App.cycleName(c, i)]), selected || App.st.books[bid].currentCycleId)}</select>`);
     };
     const mode = prev ? `${E.sessionFormat(App.st, prev)}:${E.unitOf(prev)}` : modeOfBook(App.st.books[first]);
+    /* Tome : saisie dans le tome, dans l'intégrale ou les deux. */
+    const O = App.omni, isVol = (bid) => !!App.st.books[bid].omnibusId;
+    const mine = (bid) => !!prev && prev.bookId === bid;
+    const volFormat = (bid) => (mine(bid) ? E.sessionFormat(App.st, prev) : E.formatOf(App.st.books[bid]));
+    const volMode = (bid) => { const f = volFormat(bid); const m = mine(bid) && O.modeOfSession(prev); return m && O.modes(f).some((x) => x[0] === m) ? m : O.defaultMode(App.st.books[bid], f); };
+    const volValues = (bid) => (mine(bid) ? O.fromSession(prev) : O.startValues(App.st.books[bid]));
+    const others = (bid) => E.volumesOf(App.st, App.st.books[bid].omnibusId).length > 1;
     const unitIn = (m) => m.split(':')[1];
     const v = prev || { date: day || today(), startTime: '', endTime: '', durationMs: null, note: '' };
     const same = (m) => !!prev && `${E.sessionFormat(App.st, prev)}:${E.unitOf(prev)}` === m;
@@ -114,21 +188,41 @@
     const original = (m) => (same(m) ? (unitIn(m) === 'percent' ? [prev.pctStart, prev.pctEnd] : [prev.pageStart, prev.pageEnd]) : null);
     /* La durée n'est préremplie que si elle apporte une information distincte des horaires. */
     const initialDuration = prev ? prev.durationMs : null;
+    const track = (bid, m, values) => {
+      if (isVol(bid)) {
+        const vm = volMode(bid);
+        return `${O.modeSelect(vm, volFormat(bid))}<div id="page-fields">${O.fields(App.st.books[bid], vm, volValues(bid), true, volFormat(bid))}</div>${!prev && others(bid) ? O.crossCheck : ''}`;
+      }
+      return `${field('Support et suivi de cette session', `<select name="mode" id="f-mode">${options(MODES, m)}</select>`)}<div class="pair" id="page-fields">${fields(bid, m, ...values)}</div>`;
+    };
+    const extra = !prev ? ''
+      : isVol(prev.bookId) && others(prev.bookId) ? `<button type="button" class="btn ghost" data-act="split-session" data-id="${prev.id}">Répartir sur deux tomes</button>`
+        : E.isOmni(App.st.books[prev.bookId]) && E.volumesOf(App.st, prev.bookId).length ? `<button type="button" class="btn ghost" data-act="assign-session" data-id="${prev.id}">Attribuer à un tome</button>` : '';
     const sheet = App.sheet(prev ? 'Modifier la session' : 'Ajouter une session passée', `<form novalidate>
       ${bookSelect(first)}<div id="cycle-field">${cycleField(first, prev && prev.cycleId)}</div>
       ${field('Date', dateInput('date', v.date))}
       <div class="pair">${field('Heure de début', timeInput('startTime', v.startTime), 'facultatif')}${field('Heure de fin', timeInput('endTime', v.endTime), 'facultatif')}</div>
       ${field('Durée réelle de lecture', durationInput('d', initialDuration), 'Vide : calculée à partir des heures, sinon inconnue.')}
-      ${field('Support et suivi de cette session', `<select name="mode" id="f-mode">${options(MODES, mode)}</select>`)}
-      <div class="pair" id="page-fields">${fields(first, mode, ...(original(mode) || [startAt(first, mode), null]))}</div>
+      <div id="track-block">${track(first, mode, isVol(first) ? null : original(mode) || [startAt(first, mode), null])}</div>
+      ${prev && prev.group ? '<small class="muted">Partie d’une session répartie sur deux tomes : elle n’est comptée qu’une fois.</small>' : ''}
       ${field('Note', `<textarea name="note" rows="2">${esc(v.note)}</textarea>`)}
       ${prev && prev.source === 'timer' ? '<small class="muted">Session chronométrée : modifier la date, les heures ou la durée remplace le détail des pauses.</small>' : ''}
-      ${submit(prev ? 'Enregistrer les modifications' : 'Ajouter la session')}
+      ${submit(prev ? 'Enregistrer les modifications' : 'Ajouter la session')}${extra}
       ${prev ? `<button type="button" class="btn link danger-text" data-act="delete-session" data-id="${prev.id}">Supprimer cette session</button>` : ''}</form>`, {
       onSubmit: async (d, s) => {
         const durationMs = readDuration(d, 'd');
-        const [format, unit] = d.mode.split(':');
-        const input = { id: prev && prev.id, bookId: d.bookId, cycleId: d.cycleId, date: d.date, startTime: normalizeTime(d.startTime), endTime: normalizeTime(d.endTime), durationMs, format, unit, pageStart: d.pageStart, pageEnd: d.pageEnd, pctStart: d.pctStart, pctEnd: d.pctEnd, note: d.note };
+        const volume = isVol(d.bookId);
+        const common = { id: prev && prev.id, bookId: d.bookId, cycleId: d.cycleId, date: d.date, startTime: normalizeTime(d.startTime), endTime: normalizeTime(d.endTime), durationMs, note: d.note };
+        let input;
+        if (volume) {
+          let typed = d;
+          /* Lecture continuée : la répartition demandera ensuite les positions atteintes. */
+          if (d.cross && durationMs === null && !(common.startTime && common.endTime)) typed = { ...d, le: d.ls, ge: d.gs, gpe: d.gps, ve: d.vs };
+          input = { ...common, format: volFormat(d.bookId), ...O.toInput(d.vmode, typed) };
+        } else {
+          const [format, unit] = d.mode.split(':');
+          input = { ...common, format, unit, pageStart: d.pageStart, pageEnd: d.pageEnd, pctStart: d.pctStart, pctEnd: d.pctEnd };
+        }
         /* Si les horaires changent sans que la durée ait été retouchée, on ne conserve pas l'ancienne durée. */
         if (prev) {
           const sameDur = durationMs !== null && prev.durationMs !== null && Math.abs(durationMs - prev.durationMs) < 1000 || durationMs === null && prev.durationMs === null;
@@ -140,13 +234,26 @@
         const r = E.saveSession(App.st, input);
         if (r.errors.length) return s.error(r.errors);
         if (!(await confirmWarnings(r.warnings))) return;
+        if (volume) O.remember(App.st.books[d.bookId], d.vmode);
         s.close();
+        if (volume && d.cross) return App.openSplit(r.ops, r.session.id, { mode: d.vmode, values: { ls: d.ls, vs: d.vs, gs: d.gs, gps: d.gps, ge: '', gpe: '' } });
         await App.run(r, prev ? 'Session modifiée.' : 'Session ajoutée.');
         if (r.reachedEnd) await proposeFinish(r.session.bookId, r.session.endDate);
       },
     });
     const q = (x) => sheet.el.querySelector(x);
     let shown = mode;
+    const bindTrack = (bid) => {
+      if (isVol(bid)) {
+        const values = volValues(bid);
+        const again = () => {
+          for (const x of sheet.el.querySelectorAll('#page-fields input[name]')) values[x.name] = x.value;
+          q('#page-fields').innerHTML = O.fields(App.st.books[bid], q('#f-vmode').value, values, !(q('#f-cross') && q('#f-cross').checked), volFormat(bid));
+        };
+        q('#f-vmode').onchange = again;
+        if (q('#f-cross')) q('#f-cross').onchange = again;
+      } else q('#f-mode').onchange = (ev) => { if (ev.target.value !== shown) redraw(q('#f-bookId').value, ev.target.value, !!prev); };
+    };
     const redraw = (bid, next, keep) => {
       const values = original(next) || (keep ? null : [startAt(bid, next), null]) || [null, null];
       q('#page-fields').innerHTML = fields(bid, next, ...values);
@@ -155,31 +262,48 @@
     q('#f-bookId').onchange = (ev) => {
       const bid = ev.target.value, m = modeOfBook(App.st.books[bid]);
       q('#cycle-field').innerHTML = cycleField(bid);
-      q('#f-mode').value = m;
       /* En modification, les valeurs d'origine sont conservées si le mode reste le même. */
-      redraw(bid, m, !!prev);
+      const values = isVol(bid) ? null : original(m) || (prev ? [null, null] : [startAt(bid, m), null]);
+      q('#track-block').innerHTML = track(bid, m, values);
+      shown = m;
+      bindTrack(bid);
     };
-    q('#f-mode').onchange = (ev) => { if (ev.target.value !== shown) redraw(q('#f-bookId').value, ev.target.value, !!prev); };
+    bindTrack(first);
   };
   App.actions['add-session'] = (el) => App.openSession({ bookId: el.dataset.id, date: el.dataset.date });
   App.actions['edit-session'] = (el) => App.openSession({ id: el.dataset.id });
   App.actions['delete-session'] = async (el) => {
-    const dialog = el.closest('dialog');
-    if (!(await App.confirm('Supprimer définitivement cette session ? Les statistiques seront recalculées.', { danger: true, ok: 'Supprimer' }))) return;
+    const dialog = el.closest('dialog'), s = App.st.sessions[el.dataset.id];
+    const parts = s && s.group ? E.groupOf(App.st, s.group) : [];
+    const question = parts.length > 1 ? `Cette session est répartie en ${parts.length} parties : elles seront toutes supprimées, définitivement. Les statistiques seront recalculées.` : 'Supprimer définitivement cette session ? Les statistiques seront recalculées.';
+    if (!(await App.confirm(question, { danger: true, ok: 'Supprimer' }))) return;
     if (dialog) dialog.close();
-    await App.commit([E.del('sessions', el.dataset.id)]); App.toast('Session supprimée.');
+    await App.commit((parts.length > 1 ? parts.map((x) => x.id) : [el.dataset.id]).map((id) => E.del('sessions', id))); App.toast('Session supprimée.');
+  };
+  App.actions['assign-session'] = (el) => {
+    const dialog = el.closest('dialog'), x = App.st.sessions[el.dataset.id];
+    if (dialog) dialog.close();
+    const list = E.volumesOf(App.st, x.bookId), current = E.omniProgress(App.st, App.st.books[x.bookId]).current;
+    App.sheet('Attribuer à un tome', `<form novalidate>${field('Tome', `<select name="volume" id="f-volume">${options(list.map((v) => [v.id, v.title]), current ? current.id : list[0].id)}</select>`, 'La session garde sa date, sa durée et sa position dans l’intégrale.')}${submit('Attribuer')}</form>`, {
+      small: true,
+      onSubmit: async (d, s) => {
+        const r = E.assignSession(App.st, x.id, d.volume);
+        if (r.errors.length) return s.error(r.errors);
+        s.close(); await App.run(r, 'Session attribuée au tome.');
+      },
+    });
   };
 
   /* ---------- Anciennes lectures et lectures existantes ---------- */
   App.openCycle = function ({ id, bookId }) {
     if (!books().length) { App.toast('Ajoutez d’abord le livre concerné.', true); return App.actions['add-menu'](); }
     const prev = id ? App.st.cycles[id] : null;
-    const first = prev ? prev.bookId : bookId || books()[0].id;
+    const first = prev ? prev.bookId : bookId || (books().find((b) => !E.isOmni(b)) || books()[0]).id;
     const d = (prev && prev.declared) || {};
     const own = prev ? E.sessionsOfCycle(App.st, prev.id) : [];
     const sheet = App.sheet(prev ? 'Modifier la lecture' : 'Ancienne lecture', `<form novalidate>
       <p class="muted">Remplissez seulement ce que vous savez. Un champ vide reste « inconnu », il ne vaut pas zéro.</p>
-      ${prev ? `<input type="hidden" name="bookId" value="${first}"><p><strong>${esc(App.st.books[first].title)}</strong></p>` : bookSelect(first) + '<button type="button" class="btn link" data-newbook>Le livre n’est pas dans la liste</button>'}
+      ${prev ? `<input type="hidden" name="bookId" value="${first}"><p><strong>${esc(bookLabel(App.st.books[first]))}</strong></p>` : bookSelect(first, (b) => !E.isOmni(b)) + '<button type="button" class="btn link" data-newbook>Le livre n’est pas dans la liste</button>'}
       ${field('État', `<select name="status" id="f-status">${options([['finished', 'Terminé'], ['abandoned', 'Abandonné'], ['paused', 'En pause'], ['reading', 'En cours']], prev ? prev.status : 'finished')}</select>`)}
       ${field('Support de cette lecture', `<select name="format" id="f-format">${options(Object.entries(E.FORMATS), prev ? E.cycleFormat(App.st, prev) : E.formatOf(App.st.books[first]))}</select>`)}
       <div class="pair">${field('Date de début', dateInput('startDate', prev && prev.startDate))}${field('Date de fin', dateInput('endDate', prev && prev.endDate))}</div>
@@ -194,7 +318,8 @@
         const shown = (id) => !s.el.querySelector(id).hidden;
         const r = E.saveCycle(App.st, { id: prev && prev.id, bookId: data.bookId, status: data.status, format: data.format, pagesUnit: legacyPaper() ? 'paper' : undefined, startDate: data.startDate, endDate: data.endDate, pages: shown('#pages-wrap') ? data.pages : null, pct: shown('#pct-wrap') ? data.pct : null, durationMs: readDuration(data, 't'), sessions: data.sessions });
         if (r.errors.length) return s.error(r.errors);
-        if (!(await confirmWarnings(r.warnings))) return;
+        const twice = r.cycle.declared && E.declaredWarning(E.applyOps(App.st, r.ops), data.bookId);
+        if (!(await confirmWarnings(twice ? [...r.warnings, twice] : r.warnings))) return;
         s.close();
         if (await App.run(r, 'Lecture enregistrée.')) { App.ui.bookTab = 'historique'; App.go('livre-' + data.bookId); }
       },
@@ -203,7 +328,7 @@
     const chosen = () => App.st.books[prev ? first : q('#f-bookId').value];
     /* Total saisi autrefois en équivalent papier pour une lecture numérique */
     function legacyPaper() { return !!prev && d.pages != null && d.unit !== 'digital' && E.cycleFormat(App.st, prev) === 'digital' && q('#f-format').value === 'digital'; }
-    const total = () => { const b = chosen(); return b && E.totalFor(b, legacyPaper() ? 'paper' : q('#f-format').value, d); };
+    const total = () => { const b = chosen(); return b && E.countFor(b, legacyPaper() ? 'paper' : q('#f-format').value, d); };
     const sync = () => {
       const b = chosen(), format = q('#f-format').value, digital = format === 'digital';
       q('#all-wrap').hidden = !total();
@@ -232,6 +357,7 @@
   App.changes['book-status'] = async (el) => {
     const id = el.dataset.id, status = el.value, b = App.st.books[id];
     el.blur();
+    if (status === 'finished' && b.omnibusId) { App.render(); return App.openFinishVolume(id); }
     if (status === 'reading' && b.status === 'finished') {
       if (!(await App.confirm('Commencer une relecture ? La lecture terminée et ses statistiques sont conservées.', { ok: 'Relire' }))) return App.render();
     }
@@ -251,6 +377,9 @@
     if (!(await App.run(E.setStatus(App.st, id, status), 'Statut mis à jour.'))) App.render();
   };
   App.actions['set-page'] = (el) => {
+    const target = App.st.books[el.dataset.id];
+    if (E.isOmni(target)) return App.openOmniPosition(target.id);
+    if (target.omnibusId) return App.openVolumePosition(target.id);
     const b = App.st.books[el.dataset.id], percent = E.usesPercent(b), p = E.progressOf(App.st, b);
     const initial = percent ? pctField(p.percent) : '';
     const digital = p.format === 'digital', shown = p.page == null ? null : Math.round(p.page);
@@ -302,6 +431,7 @@
   }
   App.actions['delete-book'] = async (el) => {
     const b = App.st.books[el.dataset.id];
+    if (E.isOmni(b)) return App.deleteOmnibusSheet(b.id);
     const n = E.sessionsOfBook(App.st, b.id).length, c = E.cyclesOf(App.st, b.id).length;
     if (!(await App.confirm(`Supprimer « ${b.title} » ainsi que ${plural(c, 'lecture')} et ${plural(n, 'session')} ? Cette action est définitive.`, { danger: true, ok: 'Supprimer le livre' }))) return;
     App.go('bibliotheque');
@@ -338,25 +468,44 @@
     const v = { title: '', authors: [], genres: [], pages: null, isbn: '', publisher: '', publishedDate: '', series: '', volume: '', summary: '', cover: '', ...initial };
     const text = (name, val, extra = '') => `<input name="${name}" id="f-${name}" value="${esc(val)}" ${extra}>`;
     let coverValue = v.cover;
-    const sheet = App.sheet(prev ? 'Modifier la fiche' : 'Nouveau livre', `<form novalidate>
+    /* Trois fiches : livre, intégrale, tome d'une intégrale. */
+    const host = App.st.books[opts.omnibus || v.omnibusId] || null;
+    const startKind = host ? 'volume' : v.kind === 'omnibus' || opts.kind === 'omnibus' ? 'omnibus' : 'book';
+    const TITLES = { book: ['Nouveau livre', 'Ajouter à ma bibliothèque'], omnibus: ['Nouvelle intégrale', 'Ajouter l’intégrale'], volume: ['Nouveau tome', 'Ajouter le tome'] };
+    const hostDigital = host && E.formatOf(host) === 'digital', b0 = v.bounds || {};
+    const pageKeys = hostDigital ? ['digitalStart', 'digitalEnd'] : ['pageStart', 'pageEnd'];
+    const volumeFields = () => `
+      ${field('Numéro dans l’intégrale', text('volume', v.volume), 'Facultatif. L’ordre des tomes se règle sur la fiche de l’intégrale.')}
+      <div class="pair">${field('Première page affichée', numInput('firstPage', v.firstPage))}${field('Dernière page affichée', numInput('lastPage', v.lastPage))}</div>
+      <small class="muted">Numérotation propre à ce tome (elle peut commencer à 7, par exemple). Tout peut rester vide.</small>
+      <details ${v.bounds ? 'open' : ''}><summary>Limites du tome dans l’intégrale (facultatif)</summary>
+        <div class="pair">${field('Début (%)', percentInput('bpctStart', b0.pctStart))}${field('Fin (%)', percentInput('bpctEnd', b0.pctEnd))}</div>
+        <div class="pair">${field(hostDigital ? 'Première page numérique' : 'Première page', numInput('bstart', b0[pageKeys[0]]))}${field(hostDigital ? 'Dernière page numérique' : 'Dernière page', numInput('bend', b0[pageKeys[1]]))}</div>
+        <small class="muted">Dans la numérotation de l’intégrale entière. Sans limites, aucune répartition n’est inventée.</small></details>`;
+    const sheet = App.sheet(prev ? 'Modifier la fiche' : TITLES[startKind][0], `<form novalidate>
       ${initial.source ? `<p class="note">Informations trouvées via ${esc(Books.SOURCES[initial.source])}. Vérifiez-les, surtout le nombre de pages de votre édition.</p>` : ''}
-      ${field('Titre', text('title', v.title, 'required'))}${field('Auteur(s)', text('authors', v.authors.join(', ')), 'Séparez plusieurs noms par une virgule.')}
-      ${field('Format', `<select name="format" id="f-format">${options([['paper', 'Papier'], ['digital', 'Numérique (ebook)']], v.format || 'paper')}</select>`)}
-      <div id="tracking-wrap">${field('Suivi de lecture', `<select name="tracking" id="f-tracking">${options([['percent', 'En pourcentage'], ['pages', 'En pages numériques']], v.format === 'digital' ? v.tracking || 'percent' : 'percent')}</select>`, 'Intégrale dont les pages recommencent à chaque tome ? Choisissez le pourcentage. Modifiable à tout moment.')}
-      ${field('Pages de l’édition numérique', numInput('digitalPages', v.digitalPages), 'Total affiché par votre liseuse. Facultatif en suivi par pourcentage.')}</div>
+      ${host ? `<p class="note">Tome de « ${esc(host.title)} » · ${E.FORMATS[E.formatOf(host)].toLowerCase()}</p>` : field('Type d’ouvrage', `<select name="kind" id="f-kind">${options([['book', 'Livre individuel'], ['omnibus', 'Intégrale (plusieurs tomes)']], startKind)}</select>`)}
+      ${field('Titre', text('title', v.title, 'required'))}${field('Auteur(s)', text('authors', v.authors.join(', ')), host ? 'Vide : les auteurs de l’intégrale.' : 'Séparez plusieurs noms par une virgule.')}
+      ${host ? '' : field('Format', `<select name="format" id="f-format">${options([['paper', 'Papier'], ['digital', 'Numérique (ebook)']], v.format || 'paper')}</select>`)}
+      <div id="entry-wrap">${field('Suivi de lecture de l’intégrale', '<select name="entry" id="f-entry"></select>', 'Ce que vous saisissez le plus souvent. Les autres saisies restent possibles à chaque session.')}</div>
+      <div id="tracking-wrap">${field('Suivi de lecture', `<select name="tracking" id="f-tracking">${options([['percent', 'En pourcentage'], ['pages', 'En pages numériques']], v.format === 'digital' ? v.tracking || 'percent' : 'percent')}</select>`, 'Pour une intégrale, choisissez « Intégrale » comme type d’ouvrage. Modifiable à tout moment.')}</div>
+      <div id="digital-wrap">${field('Pages de l’édition numérique', numInput('digitalPages', v.digitalPages), 'Total affiché par votre liseuse. Facultatif.')}</div>
       <div class="pair">${field('Pages édition papier', numInput('pages', v.pages))}${field('ISBN', text('isbn', v.isbn, 'inputmode="numeric" autocomplete="off"'))}</div>
       <small class="muted" id="pages-hint">Facultatif pour un ebook : les pages papier servent aux équivalents estimés.</small>
       ${field('Genre(s)', text('genres', v.genres.join(', ')), 'Le premier sert à la répartition par genre.')}
-      <div class="pair">${field('Saga', text('series', v.series))}${field('Tome', text('volume', v.volume))}</div>
+      ${host ? volumeFields() : `<div class="pair" id="series-wrap">${field('Saga', text('series', v.series))}${field('Tome', text('volume', v.volume))}</div>`}
       <div class="pair">${field('Éditeur', text('publisher', v.publisher))}${field('Date de publication', text('publishedDate', v.publishedDate, 'placeholder="2024 ou 2024-03-15"'))}</div>
       ${field('Résumé', `<textarea name="summary" rows="4">${esc(v.summary)}</textarea>`)}
       <fieldset><legend>Couverture</legend><div class="cover-edit"><span id="cover-preview">${cover(v, 'lg')}</span><div>
         <label class="btn ghost file">Choisir ou photographier<input type="file" accept="image/*" id="cover-file"></label>
         <button type="button" class="btn link" id="cover-remove">Retirer l’image</button></div></div>
         ${ART ? '' : field('Ou adresse d’une image', text('coverUrl', v.cover.startsWith('data:') ? '' : v.cover, 'type="url" placeholder="https://…"'))}</fieldset>
-      ${prev ? '' : field('Statut', `<select name="status" id="f-status">${options(E.STATUS.map((s) => [s, E.STATUS_LABEL[s]]), v.status || 'to_read')}</select>`)}
-      ${submit(prev ? 'Enregistrer la fiche' : 'Ajouter à ma bibliothèque')}</form>`, {
+      ${prev ? '' : `<div id="status-wrap">${field('Statut', `<select name="status" id="f-status">${options(E.STATUS.map((s) => [s, E.STATUS_LABEL[s]]), v.status || 'to_read')}</select>`)}</div>`}
+      ${submit(prev ? 'Enregistrer la fiche' : TITLES[startKind][1])}</form>`, {
       onSubmit: async (d, s) => {
+        if (host) return saveVolumeForm(d, s);
+        if (d.kind === 'omnibus') return saveOmnibusForm(d, s);
+        if (prev && E.isOmni(prev) && E.volumesOf(App.st, prev.id).length) return s.error(['Cette intégrale contient des tomes : retirez-les avant d’en faire un livre individuel.']);
         const r = E.normalizeBook({ ...v, ...d, cover: coverValue }, prev);
         if (r.errors.length) return s.error(r.errors);
         const warnings = [];
@@ -408,8 +557,87 @@
       },
     });
     const q = (s) => sheet.el.querySelector(s);
-    const digital = () => { const on = q('#f-format').value === 'digital'; q('#tracking-wrap').hidden = !on; q('#pages-hint').hidden = !on; };
-    q('#f-format').onchange = digital; digital();
+    const kindNow = () => (host ? 'volume' : q('#f-kind').value);
+    const ENTRIES = { digital: [['percent', 'En pourcentage de l’intégrale'], ['pages', 'En pages numériques de l’intégrale'], ['local', 'En pages de chaque tome']], paper: [['pages', 'En pages de l’intégrale'], ['local', 'En pages de chaque tome']] };
+    let entry = v.entry || (v.tracking === 'pages' ? 'pages' : 'percent');
+    const sync = () => {
+      const kind = kindNow(), format = host ? E.formatOf(host) : q('#f-format').value, on = format === 'digital';
+      q('#entry-wrap').hidden = kind !== 'omnibus';
+      q('#tracking-wrap').hidden = kind !== 'book' || !on;
+      q('#digital-wrap').hidden = kind === 'book' && !on;
+      q('#pages-hint').hidden = !on;
+      if (q('#series-wrap')) q('#series-wrap').hidden = kind === 'omnibus';
+      if (q('#status-wrap')) q('#status-wrap').hidden = kind === 'omnibus';
+      q('#f-entry').innerHTML = options(ENTRIES[format], ENTRIES[format].some((x) => x[0] === entry) ? entry : ENTRIES[format][0][0]);
+      if (!prev) {
+        sheet.el.querySelector('button[type="submit"]').textContent = TITLES[kind][1];
+        const h = sheet.el.querySelector('h2'); if (h) h.textContent = TITLES[kind][0];
+      }
+    };
+    q('#f-entry') && (q('#f-entry').onchange = (ev) => { entry = ev.target.value; });
+    if (q('#f-format')) q('#f-format').onchange = sync;
+    if (q('#f-kind')) q('#f-kind').onchange = sync;
+    sync();
+
+    async function saveOmnibusForm(d, s) {
+      const input = { ...v, ...d, kind: 'omnibus', cover: coverValue, id: prev ? prev.id : undefined };
+      const checked = E.normalizeBook(input, prev);
+      const probe = E.saveOmnibus(App.st, input);
+      if (probe.errors.length) return s.error(probe.errors);
+      const warnings = checked.isbnWarning ? [checked.isbnWarning] : [];
+      const twin = !prev && E.findDuplicateBook(App.st, probe.book);
+      if (twin) warnings.push(`L’intégrale « ${twin.title} » est déjà dans votre bibliothèque.`);
+      if (prev && !E.isOmni(prev) && E.cyclesOf(App.st, prev.id).length) warnings.push('Ce livre a déjà des lectures. Elles restent sur l’intégrale, sans être attribuées à un tome (vous pourrez le faire session par session). Un livre terminé ne comptera plus dans les livres lus tant que ses tomes ne sont pas marqués comme lus.');
+      const latest = prev && App.st.books[prev.id];
+      const question = latest && (E.isOmni(latest) ? E.omniPaginationQuestion(App.st, latest, probe.book) : E.paginationQuestion(App.st, latest, probe.book));
+      let repaginate = false;
+      if (question) {
+        const choice = await askPagination(question);
+        if (choice === null) return;
+        repaginate = choice === 'new';
+      }
+      if (!(await confirmWarnings(warnings))) return;
+      const kept = await keepCover(probe.book.cover);
+      if (prev && !App.st.books[prev.id]) return s.error(['Ce livre a été supprimé entre-temps.']);
+      const r = E.saveOmnibus(App.st, { ...input, cover: kept }, Date.now(), { repaginate });
+      if (r.errors.length) return s.error(r.errors);
+      s.close();
+      if (await App.commit(r.ops)) App.toast(prev ? 'Fiche enregistrée.' : 'Intégrale ajoutée : ajoutez maintenant ses tomes.');
+      if (opts.after) opts.after(r.book.id);
+      else if (!prev || !E.isOmni(prev)) { App.ui.omniTab = 'tomes'; App.go('livre-' + r.book.id); }
+    }
+    async function saveVolumeForm(d, s) {
+      const bounds = { ...b0, pctStart: d.bpctStart, pctEnd: d.bpctEnd, [pageKeys[0]]: d.bstart, [pageKeys[1]]: d.bend };
+      const input = { ...v, ...d, cover: coverValue, bounds, id: prev ? prev.id : undefined };
+      const probe = E.saveVolume(App.st, host.id, input);
+      if (probe.errors.length) return s.error(probe.errors);
+      const warnings = [...probe.warnings];
+      const twin = !prev && E.findDuplicateBook(App.st, probe.book);
+      if (twin) warnings.push(`« ${twin.title} » est déjà dans votre bibliothèque. Pour éviter un doublon, utilisez plutôt « Ajouter un livre existant » sur l’intégrale.`);
+      const latest = prev && App.st.books[prev.id];
+      const question = latest && E.paginationQuestion(App.st, latest, probe.book);
+      let repaginate = false;
+      if (question) {
+        const choice = await askPagination(question);
+        if (choice === null) return;
+        repaginate = choice === 'new';
+      }
+      if (!(await confirmWarnings(warnings))) return;
+      const kept = await keepCover(probe.book.cover);
+      if (prev && !App.st.books[prev.id]) return s.error(['Ce tome a été supprimé entre-temps.']);
+      const r = E.saveVolume(App.st, host.id, { ...input, cover: kept }, Date.now(), { repaginate });
+      if (r.errors.length) return s.error(r.errors);
+      const ops = [...r.ops];
+      if (!prev && d.status && d.status !== 'to_read') {
+        const status = E.setStatus(E.applyOps(App.st, ops), r.book.id, d.status, { endDate: null });
+        if (status.errors.length) return s.error(status.errors);
+        ops.push(...status.ops);
+      }
+      App.ui.readPage = null; App.ui.omniStart = null;
+      s.close();
+      if (await App.commit(ops)) App.toast(prev ? 'Fiche enregistrée.' : 'Tome ajouté.');
+      if (opts.after) opts.after(r.book.id);
+    }
     const preview = () => { q('#cover-preview').innerHTML = cover({ title: q('#f-title').value || 'Titre', authors: [], cover: coverValue }, 'lg'); };
     q('#cover-file').onchange = async (ev) => {
       if (!ev.target.files[0]) return;
@@ -427,12 +655,13 @@
       ${item('search', 'search', 'Rechercher en ligne', ART ? 'Indisponible dans l’Artifact' : 'Titre, auteur ou ISBN')}
       ${item('scan', 'scan', 'Scanner le code-barres', ART ? 'Photo uniquement dans l’Artifact' : 'Avec l’appareil photo')}
       ${item('manual', 'edit', 'Saisie manuelle', 'Créer entièrement la fiche')}
+      ${item('omni', 'books', 'Intégrale', 'Plusieurs tomes en un seul ouvrage')}
       ${item('old', 'calendar', 'Ancienne lecture', 'Un livre déjà lu')}</div>`, { small: true });
     s.body.onclick = (ev) => {
       const b = ev.target.closest('[data-menu]');
       if (!b) return;
       s.close();
-      ({ search: () => App.openSearch(), scan: () => App.openScan(), manual: () => App.openBookForm({}), old: () => App.openCycle({}) })[b.dataset.menu]();
+      ({ search: () => App.openSearch(), scan: () => App.openScan(), manual: () => App.openBookForm({}), omni: () => App.openBookForm({}, { kind: 'omnibus' }), old: () => App.openCycle({}) })[b.dataset.menu]();
     };
   };
 

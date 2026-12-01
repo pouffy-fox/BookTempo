@@ -1,7 +1,7 @@
 /* BookTempo — mise en cache de l'application pour l'usage hors connexion.
    Les données de lecture ne passent jamais par ici : elles sont dans IndexedDB. */
-const CACHE = 'booktempo-8130a297c6a9';
-const FILES = ["./", "./app.css", "./books.js", "./charts.js", "./engine.js", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./index.html", "./main.js", "./manifest.webmanifest", "./sans.woff", "./serif.woff", "./store.js", "./ui-core.js", "./ui-drive.js", "./ui-forms.js", "./ui-review.js", "./ui-views.js"];
+const CACHE = 'booktempo-b1c3f6a03838';
+const FILES = ["./", "./app.css", "./books.js", "./charts.js", "./engine.js", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./index.html", "./main.js", "./manifest.webmanifest", "./omnibus.js", "./sans.woff", "./serif.woff", "./store.js", "./ui-core.js", "./ui-drive.js", "./ui-forms.js", "./ui-omnibus.js", "./ui-review.js", "./ui-views.js"];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
