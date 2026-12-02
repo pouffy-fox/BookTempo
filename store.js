@@ -73,7 +73,8 @@
       }
     };
     const timeout = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('La base ne répond pas.')), 12000))]);
-    let chunked = {};
+    let chunked = {}, metaParts = {};
+    const PIECE = 180000; /* un document est limité à 256 Ko */
     return {
       kind: 'claude',
       async load() {
@@ -88,13 +89,23 @@
           if (snap.size < 1000) break;
           last = docs[docs.length - 1].k;
         }
-        chunked = {};
+        chunked = {}; metaParts = {};
+        const pieces = {};
+        for (const d of docs) if (d.type === 'metapart') { (pieces[d.id] = pieces[d.id] || {})[d.part] = d.data; metaParts[d.id] = Math.max(metaParts[d.id] || 0, d.part); }
         for (const d of docs) {
           if (d.type === 'book') {
             if (d.part > 0) chunked[d.bookId] = Math.max(chunked[d.bookId] || 0, d.part);
             if (d.book) st.books[d.book.id] = JSON.parse(JSON.stringify(d.book));
             for (const c of ['cycles', 'sessions']) for (const x of Object.values(d[c] || {})) st[c][x.id] = JSON.parse(JSON.stringify(x));
-          } else if (d.type === 'meta') st.meta[d.id] = JSON.parse(JSON.stringify(d.value));
+          } else if (d.type === 'meta') {
+            const value = JSON.parse(JSON.stringify(d.value));
+            if (d.parts > 1) {
+              const rest = Array.from({ length: d.parts - 1 }, (_, i) => (pieces[d.id] || {})[i + 1]);
+              if (rest.some((x) => typeof x !== 'string')) continue; /* image incomplète : ignorée */
+              value.data += rest.join('');
+            }
+            st.meta[d.id] = value;
+          }
         }
         return st;
       },
@@ -128,9 +139,19 @@
           chunked[id] = Math.max(0, parts.length - 1);
         }
         for (const id of metas) {
-          const key = 'm-' + id;
-          if (after.meta[id] === undefined) await retry(() => col.doc(key).delete());
-          else await retry(() => col.doc(key).set({ type: 'meta', id, value: after.meta[id], k: key }));
+          const key = 'm-' + id, value = after.meta[id];
+          const data = value && typeof value.data === 'string' && value.data.length > PIECE ? value.data : null;
+          const parts = data ? Math.ceil(data.length / PIECE) : 1;
+          if (value === undefined) await retry(() => col.doc(key).delete());
+          else {
+            for (let i = 1; i < parts; i++) {
+              await retry(() => col.doc(`${key}~${i}`).set({ type: 'metapart', id, part: i, data: data.slice(i * PIECE, (i + 1) * PIECE), k: `${key}~${i}` }));
+              metaParts[id] = Math.max(metaParts[id] || 0, i);
+            }
+            await retry(() => col.doc(key).set(data ? { type: 'meta', id, parts, value: { ...value, data: data.slice(0, PIECE) }, k: key } : { type: 'meta', id, value, k: key }));
+          }
+          for (let i = value === undefined ? 1 : parts; i <= (metaParts[id] || 0); i++) await retry(() => col.doc(`${key}~${i}`).delete());
+          metaParts[id] = value === undefined ? 0 : parts - 1;
         }
       },
       async saveSnapshot() {},

@@ -799,7 +799,7 @@
   App.actions.goals = () => {
     const g = E.goalsOf(App.st);
     const row = (key, label, unit) => { const v = g[key] || {}; return `<div class="goal-row"><label class="check"><input type="checkbox" name="on-${key}" ${v.on ? 'checked' : ''}> ${label}</label><span><input type="number" name="v-${key}" id="f-v-${key}" inputmode="numeric" min="1" value="${v.value || ''}" aria-label="${label}, en ${unit}"><em>${unit}</em></span></div>`; };
-    App.sheet('Objectifs facultatifs', `<form novalidate><p class="muted">Cochez ceux qui vous motivent. Aucune notification, aucun reproche.</p><p class="sub">Temps et livres terminés comptent tous les formats. Les objectifs de pages comptent les pages papier, équivalents estimés des ebooks compris. Une lecture numérique sans équivalent papier n’y compte pas, et les pages numériques ne sont jamais additionnées.</p>
+    const goalSheet = App.sheet('Objectifs facultatifs', `<form novalidate><p class="muted">Cochez ceux qui vous motivent. Aucune notification, aucun reproche.</p><p class="sub">Temps et livres terminés comptent tous les formats. Les objectifs de pages comptent les pages papier, équivalents estimés des ebooks compris. Une lecture numérique sans équivalent papier n’y compte pas, et les pages numériques ne sont jamais additionnées.</p>
       <h3>Livres</h3>${row('booksYear', 'Par an', 'livres')}<h3>Pages</h3>${row('pagesDay', 'Par jour', 'pages')}${row('pagesWeek', 'Par semaine', 'pages')}${row('pagesMonth', 'Par mois', 'pages')}
       <h3>Temps de lecture</h3>${row('minutesDay', 'Par jour', 'min')}${row('minutesWeek', 'Par semaine', 'min')}${row('minutesMonth', 'Par mois', 'min')}${submit('Enregistrer')}</form>`, {
       onSubmit: async (d, s) => {
@@ -812,6 +812,7 @@
         s.close(); if (await App.commit([E.putMeta('goals', goals)])) App.toast('Objectifs enregistrés.');
       },
     });
+    App.walledSheet(goalSheet, 'objectifs');
   };
 
   /* ---------- Sauvegardes ---------- */
@@ -863,7 +864,7 @@
     const count = Object.keys(App.st.books).length;
     const merge = E.importData(App.st, data, 'merge');
     if (merge.errors.length) return App.toast(merge.errors[0], true);
-    const summary = (r) => `${plural(r.books, 'livre')}, ${plural(r.cycles, 'lecture')}, ${plural(r.sessions, 'session')} à ajouter · ${plural(r.duplicates, 'doublon ignoré', 'doublons ignorés')} · ${plural(r.updated, 'élément mis à jour', 'éléments mis à jour')}${r.invalid ? ` · ${plural(r.invalid, 'élément illisible ignoré', 'éléments illisibles ignorés')}` : ''}`;
+    const summary = (r) => `${plural(r.books, 'livre')}, ${plural(r.cycles, 'lecture')}, ${plural(r.sessions, 'session')} à ajouter · ${plural(r.duplicates, 'doublon ignoré', 'doublons ignorés')} · ${plural(r.updated, 'élément mis à jour', 'éléments mis à jour')}${r.invalid ? ` · ${plural(r.invalid, 'élément illisible ignoré', 'éléments illisibles ignorés')}` : ''}${r.images ? ` · ${plural(r.images, 'image de fond', 'images de fond')} à ajouter` : ''}${r.appearance ? ' · réglages d’apparence repris' : ''}${r.invalidImages ? ` · ${plural(r.invalidImages, 'image de fond illisible ignorée', 'images de fond illisibles ignorées')}` : ''}`;
     const s = App.sheet('Importer une sauvegarde', `<p>Fichier du ${esc(data.exportedAt ? new Date(data.exportedAt).toLocaleString('fr-FR') : 'date inconnue')} : ${plural(data.books.length, 'livre')}, ${plural(data.sessions.length, 'session')}.</p>
       <h3>${count ? 'Fusionner (recommandé)' : 'Restaurer'}</h3><p class="sub">${esc(summary(merge.report))}</p><button class="btn primary wide" data-mode="merge">${count ? 'Fusionner' : 'Restaurer'}</button>
       ${count ? `<h3>Remplacer tout</h3><p class="sub">Efface la bibliothèque actuelle (${plural(count, 'livre')}) et la remplace par le contenu du fichier.</p><button class="btn ghost danger-text wide" data-mode="replace">Remplacer tout</button>` : ''}`);
@@ -902,7 +903,7 @@
     if (await App.commit(r.ops)) App.toast('Copie restaurée.');
   };
   App.actions['wipe'] = async () => {
-    if (!(await App.confirm('Effacer toute la bibliothèque, les sessions, les objectifs et les réglages ? Exportez d’abord une sauvegarde.', { danger: true, ok: 'Tout effacer', type: 'EFFACER' }))) return;
+    if (!(await App.confirm('Effacer toute la bibliothèque, les sessions, les objectifs, les réglages et les fonds d’écran ? Exportez d’abord une sauvegarde.', { danger: true, ok: 'Tout effacer', type: 'EFFACER' }))) return;
     try { await App.backend.saveSnapshot(E.exportData(App.st)); } catch (e) { console.warn(e); }
     const ops = [];
     for (const c of ['books', 'cycles', 'sessions', 'meta']) for (const id in App.st[c]) if (!(c === 'meta' && id === 'drive')) ops.push(E.del(c, id)); /* la liaison Drive reste, pour pouvoir restaurer */
@@ -931,7 +932,7 @@
     if (!storageInfo) readStorageInfo().then((i) => { if (i) { storageInfo = i; if (App.route.name === 'reglages') App.render(); } }).catch(() => {});
     const standalone = root.matchMedia && root.matchMedia('(display-mode: standalone)').matches;
     return { title: 'Réglages', html: `
-      <section><h2>Apparence</h2>${segmented('theme', [['auto', 'Automatique'], ['light', 'Clair'], ['dark', 'Sombre']], s.theme, 'Thème')}
+      <section><h2>Apparence et personnalisation</h2>${App.lookSettings()}${segmented('theme', [['auto', 'Automatique'], ['light', 'Clair'], ['dark', 'Sombre']], s.theme, 'Thème')}
         <div class="field"><span>Taille du texte</span>${segmented('text-size', [['normal', 'Normale'], ['large', 'Grande'], ['xlarge', 'Très grande']], s.textSize, 'Taille du texte')}</div>
         <label class="check"><input type="checkbox" id="airy" data-change="airy" ${s.airy ? 'checked' : ''}>Affichage aéré (plus d’espace entre les éléments)</label>
         <div class="swatches" role="group" aria-label="Couleur principale">${ACCENTS.map(([c, n]) => `<button type="button" data-act="accent" data-v="${c}" style="--c:${c}" aria-label="${n}" aria-pressed="${s.accent === c}"></button>`).join('')}<label class="custom">Autre<input type="color" id="accent-custom" value="${s.accent}" data-change="accent"></label></div></section>

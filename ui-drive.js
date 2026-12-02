@@ -100,16 +100,17 @@
     if (!Object.keys(st.books).length) throw fail('empty', 'La bibliothèque est vide : rien à sauvegarder. Les sauvegardes déjà sur Drive restent intactes.');
     const blob = new Blob([App.exportText()], { type: 'application/json' });
     const counts = Object.fromEntries(COUNTED.map((k) => [k, Object.keys(st[k]).length]));
+    counts.images = root.BT.Look.imagesOf(st).length;
     const install = conf().installId;
     /* Le fichier du jour n'est réécrit que s'il vient de cet appareil et que rien n'a diminué :
        une suppression ou une réinstallation crée un nouveau fichier au lieu d'écraser l'ancien. */
     const same = (await listBackups()).find((f) => {
       const p = f.appProperties || {};
-      return p.day === day && p.install === install && COUNTED.every((k) => counts[k] >= Number(p[k]));
+      return p.day === day && p.install === install && Object.keys(counts).every((k) => counts[k] >= Number(p[k] || 0));
     });
     const meta = {
       name: same ? same.name : `booktempo-${day}_${E.timeStr(takenAt).replace(':', 'h')}.json`,
-      appProperties: { booktempo: 'backup', day, install, ...Object.fromEntries(COUNTED.map((k) => [k, String(counts[k])])) },
+      appProperties: { booktempo: 'backup', day, install, ...Object.fromEntries(Object.keys(counts).map((k) => [k, String(counts[k])])) },
       ...(same ? {} : { parents: [await folderId()], mimeType: 'application/json' }),
     };
     const sent = await send(same && same.id, meta, blob);
@@ -145,7 +146,7 @@
       refresh();
     }, delay);
   }
-  App.afterCommit = (ops) => { if (ops.some((o) => o.c !== 'meta' || o.id === 'goals')) schedule(); };
+  App.afterCommit = (ops) => { if (ops.some((o) => o.c !== 'meta' || ['goals', 'appearance'].includes(o.id) || root.BT.Look.isImageId(o.id))) schedule(); };
   if (!ART) root.addEventListener('online', () => schedule(1000));
   /* Après une importation, les prochains envois créent de nouveaux fichiers sans réécrire les précédents. */
   App.afterImport = () => { if (conf()) App.commit([E.putMeta('drive', { ...conf(), installId: E.uid('i') })], { render: false }); };
@@ -171,7 +172,7 @@
       else {
         const line = (f) => {
           const p = f.appProperties || {};
-          return `<button type="button" class="row" data-file="${esc(f.id)}"><span class="grow"><strong>${esc(new Date(f.modifiedTime).toLocaleString('fr-FR', { dateStyle: 'long', timeStyle: 'short' }))}</strong><span class="sub">${plural(Number(p.books || 0), 'livre')} · ${plural(Number(p.sessions || 0), 'session')}</span></span></button>`;
+          return `<button type="button" class="row" data-file="${esc(f.id)}"><span class="grow"><strong>${esc(new Date(f.modifiedTime).toLocaleString('fr-FR', { dateStyle: 'long', timeStyle: 'short' }))}</strong><span class="sub">${plural(Number(p.books || 0), 'livre')} · ${plural(Number(p.sessions || 0), 'session')}${Number(p.images) > 0 ? ' · ' + plural(Number(p.images), 'image de fond', 'images de fond') : ''}</span></span></button>`;
         };
         const sheet = App.sheet('Restaurer depuis Drive', `<p class="muted">Choisissez une sauvegarde. Rien ne change avant votre confirmation à l’écran suivant.</p><div class="menu-list">${files.map(line).join('')}</div>`);
         sheet.body.onclick = async (ev) => {

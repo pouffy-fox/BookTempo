@@ -310,11 +310,14 @@
   const mix = (a, b, t) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('');
   /* Ajuste la couleur choisie jusqu'à ce qu'elle reste lisible sur le fond. */
   function readable(hex, bg, toward) { let c = hex; for (let t = 0.08; t <= 1 && contrast(c, bg) < 4.6; t += 0.08) c = mix(hex, toward, t); return c; }
+  App.readable = readable;
   const initialTheme = document.documentElement.getAttribute('data-theme');
   App.applyAppearance = function () {
     const s = E.settingsOf(App.st), r = document.documentElement;
     if (s.theme === 'auto') { if (initialTheme) r.setAttribute('data-theme', initialTheme); else r.removeAttribute('data-theme'); } else r.setAttribute('data-theme', s.theme);
-    const light = readable(s.accent, '#f5f2ec', '#000000'), dark = readable(s.accent, '#1e2627', '#ffffff');
+    /* Sur un fond d'écran, l'accent est renforcé pour rester lisible sur des cartes translucides. */
+    const wall = r.hasAttribute('data-wall');
+    const light = readable(s.accent, wall ? '#cfccc4' : '#f5f2ec', '#000000'), dark = readable(s.accent, wall ? '#3a4546' : '#1e2627', '#ffffff');
     r.style.setProperty('--accent-light', light);
     r.style.setProperty('--accent-dark', dark);
     r.style.setProperty('--on-accent-light', contrast(light, '#ffffff') >= contrast(light, '#111718') ? '#ffffff' : '#111718');
@@ -332,7 +335,7 @@
     if (h.startsWith('livre-')) return { name: 'livre', arg: h.slice(6) };
     const review = h.match(/^bilan(?:-(\d{4}))?$/);
     if (review) return { name: 'bilan', arg: review[1] || '' };
-    return { name: h === 'reglages' || TABS.some((t) => t[0] === h) ? h : 'accueil', arg: '' };
+    return { name: h === 'reglages' || h === 'apparence' || TABS.some((t) => t[0] === h) ? h : 'accueil', arg: '' };
   };
   App.go = function (hash) {
     if (location.hash === '#' + hash) { App.route = App.parseHash(); App.render(); window.scrollTo(0, 0); } else location.hash = hash;
@@ -358,7 +361,7 @@
     view.innerHTML = v.html;
     App.renderedKey = r.name + r.arg;
     document.getElementById('title').textContent = v.title;
-    document.getElementById('back').hidden = !['livre', 'reglages', 'bilan'].includes(r.name);
+    document.getElementById('back').hidden = !['livre', 'reglages', 'bilan', 'apparence'].includes(r.name);
     document.querySelectorAll('#tabs a').forEach((a) => {
       const on = a.dataset.tab === ({ livre: 'bibliotheque', bilan: 'statistiques' }[r.name] || r.name);
       if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
